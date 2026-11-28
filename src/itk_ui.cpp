@@ -152,6 +152,15 @@ void MasterboardApp::init(const std::string& app_dir,
     hooks_ = hooks;
     apply_theme(true);
 
+    // Initialize default CERN Publication Export output directory (<app_dir>\publication_exports)
+    try {
+        std::string def_pub_dir = (std::filesystem::path(app_dir_) / "publication_exports").string();
+        std::snprintf(pub_output_dir_buf_, sizeof(pub_output_dir_buf_), "%s", def_pub_dir.c_str());
+    } catch (...) {
+        std::snprintf(pub_output_dir_buf_, sizeof(pub_output_dir_buf_), "publication_exports");
+    }
+    sync_pub_config_from_ui();
+
     discovered_files_ = ITKDataset::discover_root_files(app_dir_);
 
     // Choose initial file: CLI arg > Scc7 default > first discovered file
@@ -1083,6 +1092,9 @@ float MasterboardApp::render_main_menu_bar() {
                 ImGui::EndMenu();
             }
             ImGui::Separator();
+            if (ImGui::MenuItem("Export CERN Publication Diagrams...", nullptr, false, dataset_.is_loaded())) {
+                request_focus_pub_tab_ = true;
+            }
             if (ImGui::MenuItem("Export Comparison CSV...", nullptr, false, dataset_.is_loaded())) {
                 export_comparison_csv();
             }
@@ -2463,6 +2475,14 @@ void MasterboardApp::render_right_workbench(float panel_width, float panel_heigh
             render_tab_profiles();
             ImGui::EndTabItem();
         }
+        {
+            ImGuiTabItemFlags pub_flags = request_focus_pub_tab_ ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
+            request_focus_pub_tab_ = false;
+            if (ImGui::BeginTabItem("Publication", nullptr, pub_flags)) {
+                render_tab_publication_export();
+                ImGui::EndTabItem();
+            }
+        }
         if (ImGui::BeginTabItem("Export")) {
             render_tab_export_root();
             ImGui::EndTabItem();
@@ -3574,6 +3594,511 @@ void MasterboardApp::render_tab_profiles() {
         }
         ImPlot::EndPlot();
     }
+}
+
+PubExportContext MasterboardApp::build_pub_export_context() const {
+    PubExportContext ctx;
+    ctx.charge_idx = charge_idx_;
+    ctx.selected_charges = build_effective_charge_indices();
+    ctx.data_mode = data_mode_;
+    ctx.include_zero = include_zero_;
+    ctx.colormap = colormap_;
+    ctx.swap_axes = swap_axes_;
+    ctx.fixed_scale = fixed_scale_;
+    ctx.visible_regions = visible_regions();
+    ctx.pinned_pixels = pinned_pixels_;
+    const int nr = static_cast<int>(ctx.visible_regions.size());
+    ctx.diff_reg_a = (nr > 0) ? std::clamp(diff_reg_a_, 0, nr - 1) : 0;
+    ctx.diff_reg_b = (nr > 1) ? std::clamp(diff_reg_b_, 0, nr - 1) : 0;
+    ctx.multi_q_target_region = (multi_q_target_region_ >= 0 && multi_q_target_region_ < nr)
+                                    ? multi_q_target_region_
+                                    : -1;
+    return ctx;
+}
+
+void MasterboardApp::sync_pub_config_from_ui() {
+    pub_cfg_.experiment_tag = pub_exp_tag_buf_;
+    switch (pub_status_preset_) {
+        case 0: pub_cfg_.status_tag = "Internal"; break;
+        case 1: pub_cfg_.status_tag = "Preliminary"; break;
+        case 2: pub_cfg_.status_tag = "Work in Progress"; break;
+        case 3: pub_cfg_.status_tag = "Simulation"; break;
+        default: pub_cfg_.status_tag = pub_status_custom_buf_; break;
+    }
+    pub_cfg_.subtitle = pub_subtitle_buf_;
+
+    switch (pub_res_preset_) {
+        case 0:  pub_cfg_.width_px = 1200; pub_cfg_.height_px = 800;  break;
+        case 2:  pub_cfg_.width_px = 2400; pub_cfg_.height_px = 1600; break;
+        default: pub_cfg_.width_px = 1800; pub_cfg_.height_px = 1200; break;
+    }
+}
+
+void MasterboardApp::run_publication_export() {
+    if (!dataset_.is_loaded()) return;
+    sync_pub_config_from_ui();
+
+    std::string out_dir = pub_output_dir_buf_;
+    while (!out_dir.empty() && std::isspace(static_cast<unsigned char>(out_dir.front()))) out_dir.erase(out_dir.begin());
+    while (!out_dir.empty() && std::isspace(static_cast<unsigned char>(out_dir.back()))) out_dir.pop_back();
+    if (out_dir.empty()) {
+        set_status("Specify an output folder before exporting publication diagrams.", true);
+        return;
+    }
+
+    PubExportContext ctx = build_pub_export_context();
+    last_pub_result_ = export_publication_diagrams(dataset_, pub_cfg_, ctx, out_dir);
+    last_pub_output_dir_ = out_dir;
+    has_pub_result_ = true;
+
+    if (last_pub_result_.ok) {
+        char msg[192];
+        std::snprintf(msg, sizeof(msg), "Exported %d publication file(s) in %.1f ms",
+                      last_pub_result_.files_written, last_pub_result_.elapsed_ms);
+        set_status(msg, false);
+    } else {
+        set_status("Publication export failed: " + last_pub_result_.error_msg, true);
+    }
+}
+
+void MasterboardApp::render_tab_publication_export() {
+    const auto& info = dataset_.info();
+    const ImVec4 active_accent = dark_mode_ ? ImVec4(0.176f, 0.427f, 0.639f, 1.0f)
+                                            : ImVec4(0.106f, 0.369f, 0.620f, 1.0f);
+    const ImVec4 active_hover  = dark_mode_ ? ImVec4(0.220f, 0.490f, 0.722f, 1.0f)
+                                            : ImVec4(0.145f, 0.435f, 0.710f, 1.0f);
+    const ImVec4 active_press  = dark_mode_ ? ImVec4(0.141f, 0.353f, 0.533f, 1.0f)
+                                            : ImVec4(0.082f, 0.298f, 0.510f, 1.0f);
+    const ImVec4 warn_col      = dark_mode_ ? ImVec4(0.90f, 0.68f, 0.24f, 1.0f)
+                                            : ImVec4(0.72f, 0.44f, 0.04f, 1.0f);
+    const ImVec4 ok_col        = dark_mode_ ? ImVec4(0.36f, 0.76f, 0.50f, 1.0f)
+                                            : ImVec4(0.10f, 0.50f, 0.26f, 1.0f);
+    const ImVec4 err_col       = dark_mode_ ? ImVec4(0.88f, 0.34f, 0.34f, 1.0f)
+                                            : ImVec4(0.72f, 0.14f, 0.14f, 1.0f);
+
+    sync_pub_config_from_ui();
+    const PubExportContext pub_ctx = build_pub_export_context();
+    const int n_vis_regions = static_cast<int>(pub_ctx.visible_regions.size());
+    const int n_pinned_px   = static_cast<int>(pub_ctx.pinned_pixels.size());
+    const int n_sel_charges = static_cast<int>(pub_ctx.selected_charges.size());
+
+    // Dedicated scrollable studio container
+    ImGui::BeginChild("##PubStudioScroll", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None);
+
+    // ---- Compact Live Context Strip ----
+    {
+        double cur_q = (charge_idx_ >= 0 && charge_idx_ < info.n_charges) ? info.charges[charge_idx_] : 0.0;
+        push_mono_font();
+        ImGui::TextDisabled("State: Q=%s | %s | %s | ROIs:%d | Pins:%d | %s | %s",
+                            format_charge(cur_q).c_str(),
+                            data_mode_ == DataMode::ZOH ? "ZOH" : "Raw",
+                            include_zero_ ? "Inc. ToT=0" : "ToT>0 Only",
+                            n_vis_regions,
+                            n_pinned_px,
+                            colormap_name(colormap_),
+                            swap_axes_ ? "X:Col Y:Row" : "X:Row Y:Col");
+        pop_mono_font();
+    }
+
+    // =========================================================================
+    // Section A — Diagram Selection Checklist
+    // =========================================================================
+    ImGui::BeginChild("##PubSecA", ImVec2(-1.0f, 0.0f),
+                      ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
+    ImGui::SeparatorText("A. Diagram Selection Checklist");
+
+    // Quick selection strip
+    auto set_all_diagrams = [&](bool v) {
+        for (int i = 0; i < static_cast<int>(PubDiagramId::COUNT); ++i) {
+            pub_cfg_.selected[i] = v;
+        }
+    };
+    if (ImGui::SmallButton("Select All")) {
+        set_all_diagrams(true);
+    }
+    ImGui::SameLine(0.0f, 4.0f);
+    if (ImGui::SmallButton("Clear")) {
+        set_all_diagrams(false);
+    }
+    ImGui::SameLine(0.0f, 4.0f);
+    if (ImGui::SmallButton("2D Maps")) {
+        set_all_diagrams(false);
+        pub_cfg_.selected[static_cast<int>(PubDiagramId::ChipToTMap)] = true;
+        pub_cfg_.selected[static_cast<int>(PubDiagramId::LeastChargeMap)] = true;
+        pub_cfg_.selected[static_cast<int>(PubDiagramId::AlwaysDeadMap)] = true;
+    }
+    draw_help_tooltip("Select all three 2D spatial chip maps (ToT, Least Charge, Always-Dead).");
+    ImGui::SameLine(0.0f, 4.0f);
+    if (ImGui::SmallButton("7th/8th Set")) {
+        set_all_diagrams(false);
+        pub_cfg_.selected[static_cast<int>(PubDiagramId::ChipToTMap)] = true;
+        pub_cfg_.selected[static_cast<int>(PubDiagramId::LeastChargeMap)] = true;
+        pub_cfg_.selected[static_cast<int>(PubDiagramId::AlwaysDeadMap)] = true;
+        pub_cfg_.selected[static_cast<int>(PubDiagramId::MultiChargeToTDist)] = true;
+        pub_cfg_.selected[static_cast<int>(PubDiagramId::RowAverageProfile)] = true;
+        pub_cfg_.selected[static_cast<int>(PubDiagramId::ColAverageProfile)] = true;
+        pub_cfg_.selected[static_cast<int>(PubDiagramId::DeadSpatialProfiles)] = true;
+    }
+    draw_help_tooltip("Classic 7th/8th Analysis diagnostic suite (2D maps, 1D profiles, multi-Q distributions, dead spatial profiles).");
+    ImGui::SameLine(0.0f, 4.0f);
+    if (ImGui::SmallButton("Bifurcation Set")) {
+        set_all_diagrams(false);
+        pub_cfg_.selected[static_cast<int>(PubDiagramId::ChipToTMap)] = true;
+        pub_cfg_.selected[static_cast<int>(PubDiagramId::MeanToTvsCharge)] = true;
+        pub_cfg_.selected[static_cast<int>(PubDiagramId::DeltaToTvsCharge)] = true;
+        pub_cfg_.selected[static_cast<int>(PubDiagramId::RegionToTDist)] = true;
+        pub_cfg_.selected[static_cast<int>(PubDiagramId::ColAverageProfile)] = true;
+    }
+    draw_help_tooltip("Region comparison & column-250 bifurcation publication figure set.");
+
+    int n_checked_diagrams = 0;
+    for (int i = 0; i < static_cast<int>(PubDiagramId::COUNT); ++i) {
+        if (pub_cfg_.selected[i]) ++n_checked_diagrams;
+    }
+    ImGui::SameLine(0.0f, 10.0f);
+    push_mono_font();
+    ImGui::TextDisabled("[%d / %d selected]", n_checked_diagrams, static_cast<int>(PubDiagramId::COUNT));
+    pop_mono_font();
+
+    ImGui::Spacing();
+
+    auto render_diagram_item = [&](PubDiagramId id) {
+        const int idx = static_cast<int>(id);
+        const PubDiagramMeta& meta = get_pub_diagram_meta(id);
+        ImGui::PushID(31000 + idx);
+        ImGui::Checkbox(meta.short_name, &pub_cfg_.selected[idx]);
+        draw_help_tooltip(meta.description);
+
+        // Subtle inline readiness hints
+        const char* hint = nullptr;
+        bool hard_req = false;
+        switch (id) {
+            case PubDiagramId::MeanToTvsCharge:
+            case PubDiagramId::RegionToTDist:
+                if (n_vis_regions == 0) {
+                    hint = "[requires 1+ visible region]";
+                    hard_req = true;
+                }
+                break;
+            case PubDiagramId::DeltaToTvsCharge:
+                if (n_vis_regions < 2) {
+                    hint = "[requires 2+ regions]";
+                    hard_req = true;
+                }
+                break;
+            case PubDiagramId::PixelVsRegionTraces:
+                if (n_pinned_px == 0) {
+                    hint = "[pin a pixel first]";
+                    hard_req = true;
+                }
+                break;
+            case PubDiagramId::MultiChargeToTDist:
+                if (n_sel_charges < 2) {
+                    hint = "[select 2+ charges in Regions tab]";
+                }
+                break;
+            case PubDiagramId::AlwaysDeadMap:
+            case PubDiagramId::DeadSpatialProfiles:
+                if (info.total_dead_pixels == 0) {
+                    hint = "[0 always-dead px in file]";
+                }
+                break;
+            default:
+                break;
+        }
+        if (hint) {
+            ImGui::Indent(22.0f);
+            push_mono_font();
+            if (pub_cfg_.selected[idx] && hard_req) {
+                ImGui::TextColored(warn_col, "%s", hint);
+            } else {
+                ImGui::TextDisabled("%s", hint);
+            }
+            pop_mono_font();
+            ImGui::Unindent(22.0f);
+        }
+        ImGui::PopID();
+    };
+
+    if (ImGui::BeginTable("##PubChecklistCols", 2,
+                          ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoBordersInBody)) {
+        ImGui::TableNextRow();
+
+        // Column 0: 2D Maps, Profiles, Dead Pixels
+        ImGui::TableNextColumn();
+        ImGui::TextColored(active_accent, "2D Maps");
+        render_diagram_item(PubDiagramId::ChipToTMap);
+        render_diagram_item(PubDiagramId::LeastChargeMap);
+        render_diagram_item(PubDiagramId::AlwaysDeadMap);
+
+        ImGui::Spacing();
+        ImGui::TextColored(active_accent, "Profiles");
+        render_diagram_item(PubDiagramId::RowAverageProfile);
+        render_diagram_item(PubDiagramId::ColAverageProfile);
+
+        ImGui::Spacing();
+        ImGui::TextColored(active_accent, "Dead Pixels");
+        render_diagram_item(PubDiagramId::DeadSpatialProfiles);
+
+        // Column 1: Regions, Histograms, Pixels
+        ImGui::TableNextColumn();
+        ImGui::TextColored(active_accent, "Regions");
+        render_diagram_item(PubDiagramId::MeanToTvsCharge);
+        render_diagram_item(PubDiagramId::DeltaToTvsCharge);
+
+        ImGui::Spacing();
+        ImGui::TextColored(active_accent, "Histograms");
+        render_diagram_item(PubDiagramId::RegionToTDist);
+        render_diagram_item(PubDiagramId::MultiChargeToTDist);
+
+        ImGui::Spacing();
+        ImGui::TextColored(active_accent, "Pixels");
+        render_diagram_item(PubDiagramId::PixelVsRegionTraces);
+
+        ImGui::EndTable();
+    }
+    ImGui::EndChild(); // ##PubSecA
+
+    ImGui::Spacing();
+
+    // =========================================================================
+    // Section B — CERN / ATLAS Publication Template Settings
+    // =========================================================================
+    ImGui::BeginChild("##PubSecB", ImVec2(-1.0f, 0.0f),
+                      ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
+    ImGui::SeparatorText("B. CERN / ATLAS Publication Template Settings");
+
+    // Template Header controls
+    ImGui::Checkbox("Show ATLAS/CERN Header", &pub_cfg_.show_atlas_header);
+    draw_help_tooltip("Stamp bold-italic experiment label, status tag, and empirical dataset subtitle on exported figures.");
+
+    ImGui::BeginDisabled(!pub_cfg_.show_atlas_header);
+    ImGui::Indent(14.0f);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("Experiment:");
+    ImGui::SameLine(0.0f, 4.0f);
+    ImGui::SetNextItemWidth(88.0f);
+    ImGui::InputText("##PubExpTag", pub_exp_tag_buf_, sizeof(pub_exp_tag_buf_));
+
+    ImGui::SameLine(0.0f, 10.0f);
+    ImGui::TextDisabled("Status:");
+    ImGui::SameLine(0.0f, 4.0f);
+    static const char* kStatusPresets[] = {
+        "Internal", "Preliminary", "Work in Progress", "Simulation", "Custom"
+    };
+    ImGui::SetNextItemWidth(142.0f);
+    ImGui::Combo("##PubStatusPreset", &pub_status_preset_, kStatusPresets, 5);
+
+    if (pub_status_preset_ == 4) {
+        ImGui::SameLine(0.0f, 6.0f);
+        ImGui::SetNextItemWidth((std::max)(90.0f, ImGui::GetContentRegionAvail().x));
+        ImGui::InputTextWithHint("##PubStatusCustom", "Custom status...",
+                                 pub_status_custom_buf_, sizeof(pub_status_custom_buf_));
+    }
+
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("Subtitle:  ");
+    ImGui::SameLine(0.0f, 4.0f);
+    ImGui::SetNextItemWidth(-1.0f);
+    ImGui::InputTextWithHint("##PubSubtitle", "Auto from dataset when empty...",
+                             pub_subtitle_buf_, sizeof(pub_subtitle_buf_));
+    ImGui::Unindent(14.0f);
+    ImGui::EndDisabled();
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    // Resolution selector
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("Resolution:");
+    ImGui::SameLine(0.0f, 8.0f);
+    ImGui::RadioButton("Slide (1200x800)", &pub_res_preset_, 0);
+    ImGui::SameLine(0.0f, 10.0f);
+    ImGui::RadioButton("Publication (1800x1200)", &pub_res_preset_, 1);
+    ImGui::SameLine(0.0f, 10.0f);
+    ImGui::RadioButton("Print 300-DPI (2400x1600)", &pub_res_preset_, 2);
+
+    // Output Formats selector
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("Formats:   ");
+    ImGui::SameLine(0.0f, 8.0f);
+    ImGui::Checkbox("PNG (Antialiased)", &pub_cfg_.export_png);
+    draw_help_tooltip("High-resolution raster PNG rendered via native Win32 GDI+ with antialiased vector graphics.");
+    ImGui::SameLine(0.0f, 10.0f);
+    ImGui::Checkbox("Vector SVG", &pub_cfg_.export_svg);
+    draw_help_tooltip("Scalable vector graphics (.svg) suitable for LaTeX / Illustrator / Inkscape editing.");
+    ImGui::SameLine(0.0f, 10.0f);
+    ImGui::Checkbox("CERN ROOT Macro (.C)", &pub_cfg_.export_root_macro);
+    draw_help_tooltip("Standalone empirical ATLASStyle CERN ROOT .C macro for the checked diagrams (zero fit functions).");
+
+    if (!pub_cfg_.export_png && !pub_cfg_.export_svg && !pub_cfg_.export_root_macro) {
+        ImGui::TextColored(warn_col, "Select at least one output format (PNG, SVG, or ROOT .C).");
+    }
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    // Plot Options (2-column grid)
+    ImGui::TextDisabled("Plot Options:");
+    if (ImGui::BeginTable("##PubPlotOpts", 2,
+                          ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoBordersInBody)) {
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::Checkbox("External Stats Box (Outside Frame)", &pub_cfg_.stats_outside);
+        draw_help_tooltip("Place empirical mean/std/median summary panel outside the axes frame so data is never occluded.");
+        ImGui::Checkbox("ROI Boxes on 2D Maps", &pub_cfg_.overlay_regions_on_maps);
+        draw_help_tooltip("Draw visible region bounding boxes and labels on exported 2D maps.");
+        ImGui::Checkbox("Pinned Pixels on 2D Maps", &pub_cfg_.overlay_pixels_on_maps);
+        draw_help_tooltip("Draw pinned pixel crosshair markers on exported 2D maps.");
+        ImGui::Checkbox("Dead Overlay on ToT Map", &pub_cfg_.overlay_dead_on_tot);
+        draw_help_tooltip("Highlight permanently dead (ToT=0) pixels on the 2D Whole-Chip ToT map.");
+
+        ImGui::TableNextColumn();
+        ImGui::Checkbox("Dead (c,r) Labels", &pub_cfg_.show_dead_labels);
+        draw_help_tooltip("Annotate always-dead pixels with (col,row) coordinates on the Always-Dead map when N <= 40.");
+        ImGui::Checkbox("+/-1 sigma Error Bars", &pub_cfg_.show_sigma_bars);
+        draw_help_tooltip("Plot empirical +/-1 sigma spread bars on Mean ToT vs Injected Charge.");
+        ImGui::Checkbox("Col 250 Guide", &pub_cfg_.show_col250_guide);
+        draw_help_tooltip("Draw dashed vertical reference marker at Column 250 on the 1D Column Average profile.");
+        ImGui::Checkbox("Density-Normalized Histograms", &pub_cfg_.hist_as_density);
+        draw_help_tooltip("Normalize 0.1-BC ToT histograms to probability density instead of raw pixel counts.");
+
+        ImGui::EndTable();
+    }
+
+    // Re-sync after Section B widget edits so Section C preview reflects changes immediately this frame
+    sync_pub_config_from_ui();
+    ImGui::EndChild(); // ##PubSecB
+
+    ImGui::Spacing();
+
+    // =========================================================================
+    // Section C — Output Directory, File Preview Queue & Export Action
+    // =========================================================================
+    ImGui::BeginChild("##PubSecC", ImVec2(-1.0f, 0.0f),
+                      ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
+    ImGui::SeparatorText("C. Output Directory, File Preview Queue & Export Action");
+
+    // Output directory row
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("Output Folder:");
+    ImGui::SameLine(0.0f, 6.0f);
+    const float browse_btn_w = 120.0f;
+    ImGui::SetNextItemWidth((std::max)(120.0f, ImGui::GetContentRegionAvail().x - browse_btn_w - 6.0f));
+    push_mono_font();
+    ImGui::InputText("##PubOutputDir", pub_output_dir_buf_, sizeof(pub_output_dir_buf_));
+    pop_mono_font();
+    ImGui::SameLine(0.0f, 6.0f);
+    if (ImGui::Button("Browse Folder...", ImVec2(browse_btn_w, 0.0f))) {
+        if (hooks_.pick_folder_dialog) {
+            std::string chosen = hooks_.pick_folder_dialog(std::string(pub_output_dir_buf_));
+            if (!chosen.empty()) {
+                std::snprintf(pub_output_dir_buf_, sizeof(pub_output_dir_buf_), "%s", chosen.c_str());
+            }
+        }
+    }
+    draw_help_tooltip("Choose destination folder using native Windows folder picker.");
+
+    // Live file preview queue
+    const std::vector<std::string> preview_files = preview_publication_filenames(dataset_, pub_cfg_, pub_ctx);
+    const int n_files_to_gen = static_cast<int>(preview_files.size());
+
+    ImGui::Spacing();
+    push_mono_font();
+    ImGui::Text("%d diagram%s selected -> %d file%s to generate  (%dx%d px)",
+                n_checked_diagrams, n_checked_diagrams == 1 ? "" : "s",
+                n_files_to_gen, n_files_to_gen == 1 ? "" : "s",
+                pub_cfg_.width_px, pub_cfg_.height_px);
+    pop_mono_font();
+
+    const float preview_h = preview_files.empty()
+                                ? 44.0f
+                                : (std::min)(124.0f, 16.0f + static_cast<float>(preview_files.size()) * 17.5f);
+    ImGui::BeginChild("##PubPreviewQueue", ImVec2(-1.0f, preview_h), ImGuiChildFlags_Borders);
+    push_mono_font();
+    if (preview_files.empty()) {
+        ImGui::TextDisabled("Queue is empty. Check at least one diagram and one output format.");
+    } else {
+        for (int i = 0; i < n_files_to_gen; ++i) {
+            ImGui::Text("%2d. %s", i + 1, preview_files[i].c_str());
+        }
+    }
+    pop_mono_font();
+    ImGui::EndChild();
+
+    ImGui::Spacing();
+
+    // Primary export button + 1-click Open Output Folder button
+    const bool can_export = (n_files_to_gen > 0) && (pub_output_dir_buf_[0] != '\0');
+    ImGui::BeginDisabled(!can_export);
+    ImGui::PushStyleColor(ImGuiCol_Button, active_accent);
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, active_hover);
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, active_press);
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+    if (ImGui::Button("Export Selected Diagrams", ImVec2(210.0f, 28.0f))) {
+        run_publication_export();
+    }
+    ImGui::PopStyleColor(4);
+    ImGui::EndDisabled();
+
+    if (has_pub_result_ && last_pub_result_.ok && !last_pub_output_dir_.empty()) {
+        ImGui::SameLine(0.0f, 8.0f);
+        if (ImGui::Button("Open Output Folder", ImVec2(156.0f, 28.0f))) {
+            if (hooks_.open_folder) {
+                hooks_.open_folder(last_pub_output_dir_);
+            }
+        }
+        draw_help_tooltip("Open exported publication diagrams folder in Windows Explorer.");
+    }
+
+    // Export Summary, Warnings & Generated File List
+    if (has_pub_result_) {
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        push_mono_font();
+        if (last_pub_result_.ok) {
+            ImGui::TextColored(ok_col, "Exported %d file%s in %.1f ms",
+                               last_pub_result_.files_written,
+                               last_pub_result_.files_written == 1 ? "" : "s",
+                               last_pub_result_.elapsed_ms);
+            ImGui::TextDisabled("Folder: %s", last_pub_output_dir_.c_str());
+        } else {
+            ImGui::TextColored(err_col, "Export failed: %s", last_pub_result_.error_msg.c_str());
+        }
+        pop_mono_font();
+
+        if (!last_pub_result_.warnings.empty()) {
+            ImGui::Spacing();
+            for (const auto& w : last_pub_result_.warnings) {
+                ImGui::PushStyleColor(ImGuiCol_Text, warn_col);
+                ImGui::TextWrapped("Warning: %s", w.c_str());
+                ImGui::PopStyleColor();
+            }
+        }
+
+        if (!last_pub_result_.written_paths.empty()) {
+            ImGui::Spacing();
+            ImGui::TextDisabled("Generated files (%d):", static_cast<int>(last_pub_result_.written_paths.size()));
+            const float res_h = (std::min)(132.0f, 16.0f + static_cast<float>(last_pub_result_.written_paths.size()) * 17.5f);
+            ImGui::BeginChild("##PubWrittenFiles", ImVec2(-1.0f, res_h), ImGuiChildFlags_Borders);
+            push_mono_font();
+            for (int i = 0; i < static_cast<int>(last_pub_result_.written_paths.size()); ++i) {
+                const std::string& full_p = last_pub_result_.written_paths[i];
+                std::string fname = basename_only(full_p);
+                ImGui::Text("%2d. %s", i + 1, fname.c_str());
+                draw_help_tooltip(full_p.c_str());
+            }
+            pop_mono_font();
+            ImGui::EndChild();
+        }
+    }
+
+    ImGui::EndChild(); // ##PubSecC
+    ImGui::EndChild(); // ##PubStudioScroll
 }
 
 void MasterboardApp::render_tab_export_root() {

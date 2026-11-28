@@ -6,8 +6,10 @@
 // ============================================================================
 
 #include "itk_core.hpp"
+#include "itk_pub_export.hpp"
 #include "../engine/itk_bin_format.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -15,6 +17,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -180,6 +183,145 @@ void test_synthetic_exact_math() {
     std::remove(tmp_path.c_str());
 }
 
+bool read_entire_file(const std::string& path, std::string& out) {
+    std::ifstream ifs(path.c_str(), std::ios::binary);
+    if (!ifs) return false;
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    out = oss.str();
+    return !out.empty();
+}
+
+void verify_pub_export_suite(const itk::ITKDataset& ds, const std::string& out_dir, const char* tag) {
+    itk::PubExportConfig cfg{};
+    for (int i = 0; i < static_cast<int>(itk::PubDiagramId::COUNT); ++i) {
+        cfg.selected[i] = true;
+    }
+    cfg.export_png = true;
+    cfg.export_svg = true;
+    cfg.export_root_macro = true;
+    cfg.width_px = 1800;
+    cfg.height_px = 1200;
+    cfg.show_atlas_header = true;
+    cfg.stats_outside = true;
+    cfg.overlay_regions_on_maps = true;
+    cfg.overlay_pixels_on_maps = true;
+    cfg.overlay_dead_on_tot = true;
+    cfg.show_dead_labels = true;
+    cfg.show_sigma_bars = true;
+    cfg.hist_as_density = true;
+    cfg.show_col250_guide = true;
+
+    const auto& info = ds.info();
+    itk::PubExportContext ctx{};
+    ctx.charge_idx = (info.n_charges > 16) ? 16 : std::max(0, info.n_charges / 2);
+    ctx.data_mode = itk::DataMode::ZOH;
+    ctx.include_zero = false;
+    ctx.colormap = itk::ColormapId::Viridis;
+    ctx.swap_axes = false;
+    ctx.fixed_scale = true;
+
+    itk::RegionDef rA{};
+    rA.id = 1; rA.name = "Left Section (0-249)";
+    rA.color[0] = 0.0f; rA.color[1] = 0.35f; rA.color[2] = 0.75f; rA.color[3] = 1.0f;
+    rA.col_min = 0; rA.col_max = std::min(249, info.n_cols - 1);
+    rA.row_min = 0; rA.row_max = info.n_rows - 1;
+    rA.visible = true;
+
+    itk::RegionDef rB{};
+    rB.id = 2; rB.name = "Right Section (250-399)";
+    rB.color[0] = 0.85f; rB.color[1] = 0.15f; rB.color[2] = 0.20f; rB.color[3] = 1.0f;
+    rB.col_min = std::min(250, info.n_cols - 1); rB.col_max = info.n_cols - 1;
+    rB.row_min = 0; rB.row_max = info.n_rows - 1;
+    rB.visible = true;
+    ctx.visible_regions = {rA, rB};
+    ctx.diff_reg_a = 0;
+    ctx.diff_reg_b = 1;
+
+    itk::PixelPin p1{};
+    p1.col = std::min(120, info.n_cols - 1);
+    p1.row = std::min(180, info.n_rows - 1);
+    p1.pix_id = p1.col * info.n_rows + p1.row;
+    p1.color[0] = 0.80f; p1.color[1] = 0.10f; p1.color[2] = 0.20f; p1.color[3] = 1.0f;
+    p1.label = "RefA";
+
+    itk::PixelPin p2{};
+    p2.col = std::min(310, info.n_cols - 1);
+    p2.row = std::min(180, info.n_rows - 1);
+    p2.pix_id = p2.col * info.n_rows + p2.row;
+    p2.color[0] = 0.05f; p2.color[1] = 0.55f; p2.color[2] = 0.35f; p2.color[3] = 1.0f;
+    p2.label = "RefB";
+    ctx.pinned_pixels = {p1, p2};
+
+    const auto preview = itk::preview_publication_filenames(ds, cfg, ctx);
+    const auto res = itk::export_publication_diagrams(ds, cfg, ctx, out_dir);
+
+    check_true(res.ok, "PubExport all 11 diagrams succeeded");
+    check_true(res.files_written == static_cast<int>(preview.size()),
+               "PubExport written file count matches preview_publication_filenames");
+#ifdef _WIN32
+    check_true(res.files_written == 23, "PubExport Win32 produced 11 PNG + 11 SVG + 1 .C (23 files)");
+#else
+    check_true(res.files_written == 12, "PubExport non-Win32 produced 11 SVG + 1 .C (12 files)");
+#endif
+
+    int png_checked = 0;
+    int svg_checked = 0;
+    int macro_checked = 0;
+    const unsigned char kPngSig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+
+    for (const auto& path : res.written_paths) {
+        std::string bytes;
+        check_true(read_entire_file(path, bytes), "PubExport file readable and non-empty");
+        if (path.size() >= 4 && path.substr(path.size() - 4) == ".png") {
+            ++png_checked;
+            bool sig_ok = (bytes.size() > 1024) &&
+                          (std::memcmp(bytes.data(), kPngSig, 8) == 0);
+            check_true(sig_ok, "PNG file has valid \\x89PNG header and > 1 KB");
+        } else if (path.size() >= 4 && path.substr(path.size() - 4) == ".svg") {
+            ++svg_checked;
+            check_true(bytes.find("<svg") != std::string::npos &&
+                       bytes.find("</svg>") != std::string::npos,
+                       "SVG file has valid <svg> ... </svg> tags");
+        } else if (path.size() >= 2 && path.substr(path.size() - 2) == ".C") {
+            ++macro_checked;
+            check_true(bytes.find("SetAtlasPubStyle") != std::string::npos,
+                       "ROOT macro includes ATLASStyle setup");
+            check_true(bytes.find("TF1") == std::string::npos &&
+                       bytes.find("->Fit(") == std::string::npos &&
+                       bytes.find("curve_fit") == std::string::npos &&
+                       bytes.find("polyfit") == std::string::npos,
+                       "Publication ROOT macro has ZERO fit tokens");
+        }
+    }
+#ifdef _WIN32
+    check_true(png_checked == 11, "Verified all 11 PNG diagrams");
+#endif
+    check_true(svg_checked == 11, "Verified all 11 SVG diagrams");
+    check_true(macro_checked == 1, "Verified selective CERN ROOT .C macro");
+
+    // Verify graceful skip warnings when < 2 regions and no pinned pixels
+    itk::PubExportContext warn_ctx = ctx;
+    warn_ctx.visible_regions.clear();
+    warn_ctx.pinned_pixels.clear();
+    itk::PubExportConfig warn_cfg = cfg;
+    for (int i = 0; i < static_cast<int>(itk::PubDiagramId::COUNT); ++i) warn_cfg.selected[i] = false;
+    warn_cfg.selected[static_cast<int>(itk::PubDiagramId::DeltaToTvsCharge)] = true;
+    warn_cfg.selected[static_cast<int>(itk::PubDiagramId::PixelVsRegionTraces)] = true;
+    warn_cfg.export_root_macro = false;
+    const auto warn_res = itk::export_publication_diagrams(ds, warn_cfg, warn_ctx, out_dir);
+    check_true(warn_res.ok && warn_res.files_written == 0 && warn_res.warnings.size() == 2,
+               "PubExport gracefully warns and skips Delta/Pixel diagrams when prerequisites missing");
+
+    std::cout << "[INFO] Verified Publication Exporter on " << tag << " (" << res.files_written
+              << " files in " << res.elapsed_ms << " ms)\n";
+
+    // Clean up generated test files
+    for (const auto& path : res.written_paths) {
+        std::remove(path.c_str());
+    }
+}
+
 void test_real_benchmarks_if_cached() {
     // Check Scc7 and Scc46 if present in parent workspace
     const std::string scc7 = "../pixel_calib_scc7_7tot_6000e_1500Th.root";
@@ -196,6 +338,7 @@ void test_real_benchmarks_if_cached() {
         check_true(zoh6.summary.active_count == 153585, "Scc7 ZOH @6000 active == 153585");
         check_near(zoh6.summary.mean, 6.575733, 1e-4, "Scc7 ZOH @6000 mean == 6.5757");
         std::cout << "[INFO] Verified real Scc7 benchmarks (" << ds.info().load_time_ms << " ms mmap)\n";
+        verify_pub_export_suite(ds, "build/test_pub_scc7", "Scc7");
         ds.close();
     }
     if (ds.load(scc46, false, err)) {

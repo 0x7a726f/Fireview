@@ -2,6 +2,9 @@
 #include <windows.h>
 #include <commdlg.h>
 #include <shellapi.h>
+#include <objbase.h>
+#include <shobjidl.h>
+#include <shlobj.h>
 #include <d3d11.h>
 #include <dxgi.h>
 
@@ -26,6 +29,8 @@
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #endif
@@ -243,6 +248,89 @@ std::string save_file_dialog(const std::string& default_name,
     return {};
 }
 
+// Native Windows Folder Picker (modern COM IFileOpenDialog with SHBrowseForFolderA fallback)
+std::string pick_folder_dialog(const std::string& initial_dir) {
+    std::string result;
+    bool use_fallback = true;
+
+    HRESULT hr_co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    const bool should_uninit = SUCCEEDED(hr_co);
+
+    if (SUCCEEDED(hr_co)) {
+        IFileOpenDialog* pfd = nullptr;
+        HRESULT hr = CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&pfd));
+        if (SUCCEEDED(hr) && pfd) {
+            DWORD opts = 0;
+            if (SUCCEEDED(pfd->GetOptions(&opts))) {
+                pfd->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR);
+            } else {
+                pfd->SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR);
+            }
+            pfd->SetTitle(L"Select Output Folder for CERN Publication Diagrams");
+
+            if (!initial_dir.empty()) {
+                std::error_code ec;
+                std::filesystem::path init_path(initial_dir);
+                if (!std::filesystem::exists(init_path, ec) && init_path.has_parent_path()) {
+                    init_path = init_path.parent_path();
+                }
+                if (std::filesystem::exists(init_path, ec)) {
+                    IShellItem* init_item = nullptr;
+                    std::wstring wdir = init_path.wstring();
+                    if (SUCCEEDED(SHCreateItemFromParsingName(wdir.c_str(), nullptr, IID_PPV_ARGS(&init_item))) && init_item) {
+                        pfd->SetFolder(init_item);
+                        init_item->Release();
+                    }
+                }
+            }
+
+            HRESULT hr_show = pfd->Show(g_hwnd);
+            if (SUCCEEDED(hr_show)) {
+                use_fallback = false;
+                IShellItem* psi = nullptr;
+                if (SUCCEEDED(pfd->GetResult(&psi)) && psi) {
+                    PWSTR psz_path = nullptr;
+                    if (SUCCEEDED(psi->GetDisplayName(SIGDN_FILESYSPATH, &psz_path)) && psz_path) {
+                        result = std::filesystem::path(psz_path).string();
+                        CoTaskMemFree(psz_path);
+                    }
+                    psi->Release();
+                }
+            } else if (hr_show == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+                // User cancelled modern dialog — do not pop up fallback dialog
+                use_fallback = false;
+            }
+            pfd->Release();
+        }
+    }
+
+    if (use_fallback) {
+        BROWSEINFOA bi = {};
+        bi.hwndOwner = g_hwnd;
+        bi.lpszTitle = "Select Output Folder for CERN Publication Diagrams";
+        bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+        PIDLIST_ABSOLUTE pidl = SHBrowseForFolderA(&bi);
+        if (pidl) {
+            char path_buf[MAX_PATH] = {};
+            if (SHGetPathFromIDListA(pidl, path_buf)) {
+                result = path_buf;
+            }
+            CoTaskMemFree(pidl);
+        }
+    }
+
+    if (should_uninit) {
+        CoUninitialize();
+    }
+    return result;
+}
+
+// Open a folder directly in Windows File Explorer
+void open_folder_in_explorer(const std::string& folder_path) {
+    if (folder_path.empty()) return;
+    ShellExecuteA(nullptr, "open", folder_path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
 LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam)) {
         return true;
@@ -409,6 +497,12 @@ int main(int argc, char** argv) {
                                 const std::string& filter_label,
                                 const std::string& ext) -> std::string {
         return save_file_dialog(def_name, filter_label, ext);
+    };
+    hooks.pick_folder_dialog = [](const std::string& initial_dir) -> std::string {
+        return pick_folder_dialog(initial_dir);
+    };
+    hooks.open_folder = [](const std::string& folder_path) {
+        open_folder_in_explorer(folder_path);
     };
     hooks.upload_chip_texture = [](const uint32_t* rgba, int w, int h) -> ImTextureID {
         return g_chipTexture.update(g_pd3dDevice, g_pd3dDeviceContext, rgba, w, h);

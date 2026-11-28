@@ -65,7 +65,7 @@ cl.exe /nologo /std:c++17 /O2 /GL /MT /EHsc /W3 /MP /DNDEBUG /D_CRT_SECURE_NO_WA
     /Isrc /Iengine /Ithird_party\miniz /Ithird_party\imgui /Ithird_party\imgui\backends /Ithird_party\implot ^
     /Fo:%OBJ_DIR%\gui\ ^
     /Fe:%STAGE_DIR%\ITK_Masterboard.exe ^
-    src\main.cpp src\itk_ui.cpp src\itk_core.cpp src\itk_native_root.cpp ^
+    src\main.cpp src\itk_ui.cpp src\itk_core.cpp src\itk_native_root.cpp src\itk_pub_export.cpp ^
     third_party\miniz\miniz.c ^
     third_party\imgui\imgui.cpp ^
     third_party\imgui\imgui_draw.cpp ^
@@ -76,7 +76,7 @@ cl.exe /nologo /std:c++17 /O2 /GL /MT /EHsc /W3 /MP /DNDEBUG /D_CRT_SECURE_NO_WA
     third_party\implot\implot.cpp ^
     third_party\implot\implot_items.cpp ^
     /link /LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup ^
-    d3d11.lib dxgi.lib d3dcompiler.lib user32.lib gdi32.lib comdlg32.lib shell32.lib
+    d3d11.lib dxgi.lib d3dcompiler.lib user32.lib gdi32.lib gdiplus.lib ole32.lib comdlg32.lib shell32.lib
 if errorlevel 1 (
     echo [ERROR] Failed to compile ITK_Masterboard.exe
     popd
@@ -101,8 +101,8 @@ cl.exe /nologo /std:c++17 /O2 /GL /MT /EHsc /W3 /DNDEBUG /D_CRT_SECURE_NO_WARNIN
     /Isrc /Iengine /Ithird_party\miniz ^
     /Fo:%OBJ_DIR%\test\ ^
     /Fe:%STAGE_DIR%\ITK_TestCore.exe ^
-    src\itk_core.cpp src\itk_native_root.cpp tests\verify_core.cpp third_party\miniz\miniz.c ^
-    /link /LTCG /OPT:REF /OPT:ICF
+    src\itk_core.cpp src\itk_native_root.cpp src\itk_pub_export.cpp tests\verify_core.cpp third_party\miniz\miniz.c ^
+    /link /LTCG /OPT:REF /OPT:ICF gdiplus.lib ole32.lib
 if errorlevel 1 (
     echo [ERROR] Failed to compile ITK_TestCore.exe
     popd

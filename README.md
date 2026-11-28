@@ -26,10 +26,13 @@ Designed strictly around empirical pre-fit detector diagnostics (whole-chip 2D m
    - Click any pixel on the 2D map (`Pick Pixel` tool) or enter `(Col, Row)` / `pixID` (`0..153599`) to pin multiple specific pixels.
    - Inspect each pixel's full empirical ZOH & Raw ToT traces overlaid directly against selected Region averages and Whole-Chip averages, with exact `ΔToT` and `Z-score` tables across chosen specific charges.
 
-4. **7th / 8th Analysis Diagnostics & Exports (`Profiles & Diagnostics` and `Export & CERN ROOT` Tabs)**
-   - Dynamic **Row Average Profile (384 Rows)** and **Column Average Profile (400 Columns)** with `Col 250` guide.
-   - Multi-charge `0.1-BC` ToT distributions (Whole Chip or any Region) and `ImGuiListClipper`-accelerated searchable click-to-locate **Dead Pixel Table**.
-   - Native Save dialogs for **CSV comparison tables** and standalone **zero-fit CERN ROOT C++ Macros (`.C`)** with live preview & clipboard copy.
+4. **Always-Dead Pixels View & Dedicated Tab (`ToT = 0 ∀Q`)**
+   - High-visibility vector crimson markers on the 2D chip map (`7×7 px` with automatic anti-overlap `(c,r)` callout labels when `N ≤ 40`, `3×3 px` when `N > 100`), optional `Dead Overlay` on any map layer, and a dedicated **Always-Dead** tab with per-region dead counts, dead-per-column/row histograms, click-to-zoom table, and CSV export.
+
+5. **CERN / ATLAS Publication Diagram Export Studio (`Publication` Tab & `File -> Export CERN Publication Diagrams...`)**
+   - Dedicated selective export region where you check any subset of **11 empirical diagrams** (2D ToT Map, Turn-on Map, Always-Dead Map, Mean ToT vs Charge, `Δ<ToT>`, Region ToT Histograms, Multi-Charge Histograms, Pixel vs Region Traces, Row Profile, Column Profile, Dead Spatial Profiles).
+   - Renders natively in pure C++17 using full **CERN / ATLAS publication template** styling (pure white canvas, inward major/minor ticks on all 4 axes, right-aligned X title, top-aligned `-90°` Y title, bold-italic `ATLAS` + status header, framed `TLegend`, optional external stats box outside the plot frame — **strictly zero fit functions**).
+   - Batch-exports directly to any chosen folder as **Antialiased High-Res PNG** (Win32 GDI+, `1200×800` / `1800×1200` / `2400×1600`), **Cross-Platform Vector SVG**, and/or a **Selective `ATLASStyle` CERN ROOT `.C` Macro**.
 
 ---
 

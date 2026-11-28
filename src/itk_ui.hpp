@@ -2,6 +2,7 @@
 
 #include "itk_core.hpp"
 #include "itk_colormaps.hpp"
+#include "itk_pub_export.hpp"
 #include "imgui.h"
 
 #include <cstdint>
@@ -16,6 +17,8 @@ struct PlatformHooks {
     std::function<std::string(const std::string& default_name,
                               const std::string& filter_label,
                               const std::string& ext)> save_file_dialog;
+    std::function<std::string(const std::string& initial_dir)> pick_folder_dialog;
+    std::function<void(const std::string& folder_path)> open_folder;
     std::function<ImTextureID(const uint32_t* rgba, int width, int height)> upload_chip_texture;
     std::function<void(const std::string& title)> set_window_title;
     std::function<void()> request_quit;
@@ -95,7 +98,13 @@ private:
     void render_tab_pixel_inspector();
     void render_tab_always_dead();
     void render_tab_profiles();
+    void render_tab_publication_export();
     void render_tab_export_root();
+
+    // Publication Export Studio helpers
+    PubExportContext build_pub_export_context() const;
+    void sync_pub_config_from_ui();
+    void run_publication_export();
 
     // Helpers
     void push_mono_font() const;
@@ -219,6 +228,19 @@ private:
     // Export / CERN ROOT macro state
     std::string root_macro_preview_;
     bool dirty_macro_ = true;
+
+    // CERN Publication Export Studio state
+    bool request_focus_pub_tab_ = false;
+    PubExportConfig pub_cfg_;
+    char pub_exp_tag_buf_[32] = "ATLAS";
+    int  pub_status_preset_ = 0; // 0=Internal, 1=Preliminary, 2=Work in Progress, 3=Simulation, 4=Custom
+    char pub_status_custom_buf_[64] = "Internal";
+    char pub_subtitle_buf_[160] = "";
+    int  pub_res_preset_ = 1;    // 0=Slide (1200x800), 1=Publication (1800x1200), 2=Print 300-DPI (2400x1600)
+    char pub_output_dir_buf_[512] = "";
+    bool has_pub_result_ = false;
+    PubExportResult last_pub_result_;
+    std::string last_pub_output_dir_;
 
     // Lazy compute caches
     bool dirty_texture_ = true;

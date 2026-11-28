@@ -22,6 +22,8 @@ add_library(itk_core STATIC
     src/itk_core.hpp
     src/itk_native_root.cpp
     src/itk_native_root.hpp
+    src/itk_pub_export.cpp
+    src/itk_pub_export.hpp
     third_party/miniz/miniz.c
     third_party/miniz/miniz.h
     engine/itk_bin_format.h
@@ -31,6 +33,9 @@ target_include_directories(itk_core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/engine"
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniz"
 )
+if(WIN32)
+    target_link_libraries(itk_core PUBLIC gdiplus ole32)
+endif()
 if(MSVC)
     target_compile_options(itk_core PRIVATE /O2 /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS)
 else()
