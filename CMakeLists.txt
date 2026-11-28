@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(ITK_Masterboard VERSION 1.0.0 LANGUAGES CXX)
+project(ITK_Masterboard VERSION 1.0.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -15,16 +15,21 @@ else()
 endif()
 
 # ============================================================================
-# Core Native C++17 Empirical Analytics & Zero-Copy mmap Library
+# Core Native C++17 Empirical Analytics, Built-In ROOT Reader & mmap Library
 # ============================================================================
 add_library(itk_core STATIC
     src/itk_core.cpp
     src/itk_core.hpp
+    src/itk_native_root.cpp
+    src/itk_native_root.hpp
+    third_party/miniz/miniz.c
+    third_party/miniz/miniz.h
     engine/itk_bin_format.h
 )
 target_include_directories(itk_core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${CMAKE_CURRENT_SOURCE_DIR}/engine"
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniz"
 )
 if(MSVC)
     target_compile_options(itk_core PRIVATE /O2 /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS)

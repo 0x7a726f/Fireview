@@ -63,10 +63,10 @@ if not exist "build\obj_gui" mkdir "build\obj_gui"
 echo.
 echo [1/3] Compiling build\ITK_VerifyCLI.exe ...
 cl.exe /nologo /std:c++17 /O2 /EHsc /W3 /MD /D_CRT_SECURE_NO_WARNINGS ^
-    /Isrc /Iengine ^
+    /Isrc /Iengine /Ithird_party\miniz ^
     /Fo:build\obj_cli\ ^
     /Fe:build\ITK_VerifyCLI.exe ^
-    src\itk_core.cpp src\itk_cli_verify.cpp
+    src\itk_core.cpp src\itk_native_root.cpp src\itk_cli_verify.cpp third_party\miniz\miniz.c
 if errorlevel 1 (
     echo [ERROR] Failed to compile build\ITK_VerifyCLI.exe
     popd
@@ -77,10 +77,10 @@ echo [OK] Built build\ITK_VerifyCLI.exe
 echo.
 echo [2/3] Compiling build\ITK_TestCore.exe ...
 cl.exe /nologo /std:c++17 /O2 /EHsc /W3 /MD /D_CRT_SECURE_NO_WARNINGS ^
-    /Isrc /Iengine ^
+    /Isrc /Iengine /Ithird_party\miniz ^
     /Fo:build\obj_test\ ^
     /Fe:build\ITK_TestCore.exe ^
-    src\itk_core.cpp tests\verify_core.cpp
+    src\itk_core.cpp src\itk_native_root.cpp tests\verify_core.cpp third_party\miniz\miniz.c
 if errorlevel 1 (
     echo [ERROR] Failed to compile build\ITK_TestCore.exe
     popd
@@ -91,10 +91,11 @@ echo [OK] Built build\ITK_TestCore.exe
 echo.
 echo [3/3] Compiling build\ITK_Masterboard.exe ...
 cl.exe /nologo /std:c++17 /O2 /EHsc /W3 /MD /MP /D_CRT_SECURE_NO_WARNINGS ^
-    /Isrc /Iengine /Ithird_party\imgui /Ithird_party\imgui\backends /Ithird_party\implot ^
+    /Isrc /Iengine /Ithird_party\miniz /Ithird_party\imgui /Ithird_party\imgui\backends /Ithird_party\implot ^
     /Fo:build\obj_gui\ ^
     /Fe:build\ITK_Masterboard.exe ^
-    src\main.cpp src\itk_ui.cpp src\itk_core.cpp ^
+    src\main.cpp src\itk_ui.cpp src\itk_core.cpp src\itk_native_root.cpp ^
+    third_party\miniz\miniz.c ^
     third_party\imgui\imgui.cpp ^
     third_party\imgui\imgui_draw.cpp ^
     third_party\imgui\imgui_tables.cpp ^

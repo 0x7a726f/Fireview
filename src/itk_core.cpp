@@ -23,6 +23,7 @@
 #endif
 
 #include "itk_core.hpp"
+#include "itk_native_root.hpp"
 #include "../engine/itk_bin_format.h"
 
 #ifdef USE_CERN_ROOT
@@ -1166,7 +1167,18 @@ bool ITKDataset::build_cache_for_root(const std::string& root_path, const std::s
     }
 #endif
 
-    // Tier 2: External compiled engine/itk_root_extractor(.exe)
+    // Tier 2: Built-in zero-dependency pure C++17 CERN ROOT TFile/TBasket reader (ZLIB/uncompressed)
+    {
+        std::string builtin_err;
+        if (extract_root_builtin(root_path, bin_path, builtin_err) &&
+            validate_itkbin_file(bin_path, nullptr)) {
+            engine_used = "native_cpp_root_reader";
+            return true;
+        }
+        failures << "[native_cpp_root_reader] " << builtin_err << "; ";
+    }
+
+    // Tier 3: External compiled engine/itk_root_extractor(.exe)
     {
 #ifdef _WIN32
         const std::string ext_name = "itk_root_extractor.exe";
@@ -1251,6 +1263,17 @@ bool ITKDataset::load(const std::string& path, bool force_rebuild, std::string& 
         info_.load_time_ms =
             std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(t1 - t0).count();
         return true;
+    }
+
+    if (ends_with_ci(canon_path, ".calib")) {
+        err_msg = "'.calib' files are 1D ToT-to-Charge lookup tables (LUT), not 400x384 pixel calibration trees. "
+                  "Please open a pixel calibration '.root' file (e.g. pixel_calib_*.root) or '.itkbin' cache.";
+        return false;
+    }
+
+    if (!ends_with_ci(canon_path, ".root")) {
+        err_msg = "Unsupported file format '" + base_name + "'. Please open a CERN '.root' calibration file or '.itkbin' cache.";
+        return false;
     }
 
     uint64_t fsize = 0;

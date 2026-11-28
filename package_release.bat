@@ -62,10 +62,11 @@ mkdir "%OBJ_DIR%\test"
 echo.
 echo [1/4] Compiling statically-linked release ITK_Masterboard.exe (/MT /O2 /GL /LTCG) ...
 cl.exe /nologo /std:c++17 /O2 /GL /MT /EHsc /W3 /MP /DNDEBUG /D_CRT_SECURE_NO_WARNINGS ^
-    /Isrc /Iengine /Ithird_party\imgui /Ithird_party\imgui\backends /Ithird_party\implot ^
+    /Isrc /Iengine /Ithird_party\miniz /Ithird_party\imgui /Ithird_party\imgui\backends /Ithird_party\implot ^
     /Fo:%OBJ_DIR%\gui\ ^
     /Fe:%STAGE_DIR%\ITK_Masterboard.exe ^
-    src\main.cpp src\itk_ui.cpp src\itk_core.cpp ^
+    src\main.cpp src\itk_ui.cpp src\itk_core.cpp src\itk_native_root.cpp ^
+    third_party\miniz\miniz.c ^
     third_party\imgui\imgui.cpp ^
     third_party\imgui\imgui_draw.cpp ^
     third_party\imgui\imgui_tables.cpp ^
@@ -85,10 +86,10 @@ if errorlevel 1 (
 echo.
 echo [2/4] Compiling statically-linked release ITK_VerifyCLI.exe and ITK_TestCore.exe ...
 cl.exe /nologo /std:c++17 /O2 /GL /MT /EHsc /W3 /DNDEBUG /D_CRT_SECURE_NO_WARNINGS ^
-    /Isrc /Iengine ^
+    /Isrc /Iengine /Ithird_party\miniz ^
     /Fo:%OBJ_DIR%\cli\ ^
     /Fe:%STAGE_DIR%\ITK_VerifyCLI.exe ^
-    src\itk_core.cpp src\itk_cli_verify.cpp ^
+    src\itk_core.cpp src\itk_native_root.cpp src\itk_cli_verify.cpp third_party\miniz\miniz.c ^
     /link /LTCG /OPT:REF /OPT:ICF
 if errorlevel 1 (
     echo [ERROR] Failed to compile ITK_VerifyCLI.exe
@@ -97,10 +98,10 @@ if errorlevel 1 (
 )
 
 cl.exe /nologo /std:c++17 /O2 /GL /MT /EHsc /W3 /DNDEBUG /D_CRT_SECURE_NO_WARNINGS ^
-    /Isrc /Iengine ^
+    /Isrc /Iengine /Ithird_party\miniz ^
     /Fo:%OBJ_DIR%\test\ ^
     /Fe:%STAGE_DIR%\ITK_TestCore.exe ^
-    src\itk_core.cpp tests\verify_core.cpp ^
+    src\itk_core.cpp src\itk_native_root.cpp tests\verify_core.cpp third_party\miniz\miniz.c ^
     /link /LTCG /OPT:REF /OPT:ICF
 if errorlevel 1 (
     echo [ERROR] Failed to compile ITK_TestCore.exe
@@ -116,6 +117,7 @@ copy /y "engine\itk_bin_format.h"        "%STAGE_DIR%\engine\" >nul
 copy /y "README.md"                      "%STAGE_DIR%\" >nul
 copy /y "third_party\imgui\LICENSE.txt"  "%STAGE_DIR%\licenses\IMGUI_LICENSE.txt" >nul
 copy /y "third_party\implot\LICENSE"     "%STAGE_DIR%\licenses\IMPLOT_LICENSE.txt" >nul
+copy /y "third_party\miniz\LICENSE"      "%STAGE_DIR%\licenses\MINIZ_LICENSE.txt" >nul
 
 echo.
 echo [4/4] Verifying DLL dependencies (expect strictly Windows system DLLs) ...
@@ -129,6 +131,7 @@ if errorlevel 1 (
     popd
     exit /b 1
 )
+if exist "%STAGE_DIR%\.itk_cache" rmdir /s /q "%STAGE_DIR%\.itk_cache"
 
 echo.
 echo Creating release archive dist\%PKG_NAME%.zip ...

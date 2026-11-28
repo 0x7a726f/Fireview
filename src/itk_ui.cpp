@@ -947,10 +947,16 @@ void MasterboardApp::render_top_bar(float /*dt_sec*/) {
             ImVec4 st_col = status_is_error_ ? ImVec4(1.0f, 0.38f, 0.38f, 1.0f)
                                              : ImVec4(0.32f, 0.85f, 0.56f, 1.0f);
             ImGui::TextColored(st_col, " %s", status_msg_.c_str());
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s", status_msg_.c_str());
+            }
         }
     } else {
-        ImGui::TextColored(status_is_error_ ? ImVec4(1.0f, 0.4f, 0.4f, 1.0f) : ImVec4(0.6f, 0.7f, 0.8f, 1.0f),
-                           "%s", status_msg_.c_str());
+        ImVec4 st_col = status_is_error_ ? ImVec4(1.0f, 0.42f, 0.42f, 1.0f)
+                                         : ImVec4(0.60f, 0.72f, 0.85f, 1.0f);
+        ImGui::PushStyleColor(ImGuiCol_Text, st_col);
+        ImGui::TextWrapped("%s", status_msg_.c_str());
+        ImGui::PopStyleColor();
     }
 
     ImGui::EndChild();
