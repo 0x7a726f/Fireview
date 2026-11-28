@@ -207,6 +207,8 @@ private:
     bool hist_as_density_ = true;
     int diff_reg_a_ = 0;
     int diff_reg_b_ = 1;
+    int plot_reset_gen_ = 1;
+    int applied_plot_gen_[4] = {0, 0, 0, 0};
 
     // Pixel inspector & coordinate bar state
     std::vector<PixelPin> pinned_pixels_;

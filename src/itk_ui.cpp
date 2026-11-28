@@ -541,6 +541,7 @@ bool MasterboardApp::load_file(const std::string& path, bool force_rebuild) {
     }
 
     init_default_charges_and_regions();
+    ++plot_reset_gen_;
 
     char buf[256];
     std::snprintf(buf, sizeof(buf), "Loaded %s (%d Q steps, %d always-dead px) in %.1f ms",
@@ -1137,8 +1138,11 @@ float MasterboardApp::render_main_menu_bar() {
                 show_dead_labels_ = !show_dead_labels_;
             }
             ImGui::Separator();
-            if (ImGui::MenuItem("Reset Zoom")) {
+            if (ImGui::MenuItem("Reset Map Zoom")) {
                 reset_map_view();
+            }
+            if (ImGui::MenuItem("Reset All Plot Scales")) {
+                ++plot_reset_gen_;
             }
             ImGui::EndMenu();
         }
@@ -2678,18 +2682,30 @@ void MasterboardApp::render_tab_regions_compare() {
     }
     ImGui::NewLine();
 
+    const bool reset_tab0 = (applied_plot_gen_[0] != plot_reset_gen_);
+    const ImPlotCond plot_cond = reset_tab0 ? ImPlotCond_Always : ImPlotCond_Once;
+    const double q_max_axis = (!info.charges.empty() && info.charges.back() > 0.0)
+                                  ? (info.charges.back() * 1.03)
+                                  : 34000.0;
+
     // ---- ImPlot 1: Mean ToT vs Injected Charge (Empirical) ----
     ImGui::Checkbox("+/-1 sigma band", &show_sigma_band_);
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Reset Scales##Tab0")) {
+        ++plot_reset_gen_;
+    }
 
     if (ImPlot::BeginPlot("Mean ToT vs Injected Charge", ImVec2(-1.0f, 220.0f))) {
         ImPlot::SetupAxes("Injected Charge [e-]", "Mean ToT [BC]");
+        ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, q_max_axis, plot_cond);
+        ImPlot::SetupAxisLimits(ImAxis_Y1, 0.0, 15.8, plot_cond);
         ImPlot::SetupLegend(ImPlotLocation_NorthWest, ImPlotLegendFlags_None);
 
         double cur_q = info.charges[charge_idx_];
         ImPlotSpec vspec;
         vspec.LineColor = dark_mode_ ? ImVec4(0.85f, 0.72f, 0.25f, 0.80f) : ImVec4(0.65f, 0.45f, 0.05f, 0.80f);
         vspec.LineWeight = 1.3f;
-        vspec.Flags = ImPlotItemFlags_NoLegend;
+        vspec.Flags = ImPlotItemFlags_NoLegend | ImPlotItemFlags_NoFit;
         ImPlot::PlotInfLines("##CurrentQ", &cur_q, 1, vspec);
         ImPlot::TagX(cur_q, vspec.LineColor, "%s", format_charge_short(cur_q).c_str());
 
@@ -2744,8 +2760,9 @@ void MasterboardApp::render_tab_regions_compare() {
     }
 
     if (ImPlot::BeginPlot("ToT Distribution @ Active Charge (0.1 BC Bins)", ImVec2(-1.0f, 185.0f))) {
-        ImPlot::SetupAxes("ToT [BC]", hist_as_density_ ? "Density" : "Count");
-        ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, 16.0, ImPlotCond_Once);
+        ImPlot::SetupAxes("ToT [BC]", hist_as_density_ ? "Density" : "Count",
+                          ImPlotAxisFlags_None, ImPlotAxisFlags_AutoFit);
+        ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, 16.0, plot_cond);
         ImPlot::SetupLegend(ImPlotLocation_NorthEast, ImPlotLegendFlags_None);
 
         const auto& xs = hist_bin_edges();
@@ -2803,20 +2820,23 @@ void MasterboardApp::render_tab_regions_compare() {
         }
 
         if (ImPlot::BeginPlot("Delta Mean ToT (B - A)", ImVec2(-1.0f, 165.0f))) {
-            ImPlot::SetupAxes("Injected Charge [e-]", "Delta <ToT> [BC]");
+            ImPlot::SetupAxes("Injected Charge [e-]", "Delta <ToT> [BC]",
+                              ImPlotAxisFlags_None, ImPlotAxisFlags_AutoFit);
+            ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, q_max_axis, plot_cond);
+            ImPlot::SetupLegend(ImPlotLocation_SouthEast, ImPlotLegendFlags_None);
 
             double zero_y = 0.0;
             ImPlotSpec zspec;
             zspec.LineColor = ImVec4(0.55f, 0.55f, 0.58f, 0.60f);
             zspec.LineWeight = 1.0f;
-            zspec.Flags = ImPlotInfLinesFlags_Horizontal | ImPlotItemFlags_NoLegend;
+            zspec.Flags = ImPlotInfLinesFlags_Horizontal | ImPlotItemFlags_NoLegend | ImPlotItemFlags_NoFit;
             ImPlot::PlotInfLines("##ZeroRef", &zero_y, 1, zspec);
 
             double cur_q = info.charges[charge_idx_];
             ImPlotSpec vspec;
             vspec.LineColor = dark_mode_ ? ImVec4(0.85f, 0.72f, 0.25f, 0.75f) : ImVec4(0.65f, 0.45f, 0.05f, 0.75f);
             vspec.LineWeight = 1.2f;
-            vspec.Flags = ImPlotItemFlags_NoLegend;
+            vspec.Flags = ImPlotItemFlags_NoLegend | ImPlotItemFlags_NoFit;
             ImPlot::PlotInfLines("##CurQDiff", &cur_q, 1, vspec);
 
             const auto& ca = regs[diff_reg_a_].full_curve;
@@ -2839,6 +2859,9 @@ void MasterboardApp::render_tab_regions_compare() {
             ImPlot::PlotLine(dtitle.c_str(), xs.data(), ds.data(), n, dspec);
             ImPlot::EndPlot();
         }
+    }
+    if (reset_tab0) {
+        applied_plot_gen_[0] = plot_reset_gen_;
     }
 
     // ---- Region Summary Table ----
@@ -3089,17 +3112,29 @@ void MasterboardApp::render_tab_pixel_inspector() {
     }
 
     // ---- ImPlot: Pixel vs Region & Whole-Chip Traces ----
+    const bool reset_tab1 = (applied_plot_gen_[1] != plot_reset_gen_);
+    const ImPlotCond plot_cond = reset_tab1 ? ImPlotCond_Always : ImPlotCond_Once;
+    const double q_max_axis = (!info.charges.empty() && info.charges.back() > 0.0)
+                                  ? (info.charges.back() * 1.03)
+                                  : 34000.0;
+
     ImGui::Checkbox("Show Raw-Measured Markers", &show_raw_markers_);
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Reset Scale##Tab1")) {
+        ++plot_reset_gen_;
+    }
 
     if (ImPlot::BeginPlot("Pixel vs Region & Whole-Chip Traces", ImVec2(-1.0f, 250.0f))) {
         ImPlot::SetupAxes("Injected Charge [e-]", "ToT [BC]");
+        ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, q_max_axis, plot_cond);
+        ImPlot::SetupAxisLimits(ImAxis_Y1, 0.0, 15.8, plot_cond);
         ImPlot::SetupLegend(ImPlotLocation_NorthWest, ImPlotLegendFlags_None);
 
         double cur_q = info.charges[charge_idx_];
         ImPlotSpec vspec;
         vspec.LineColor = dark_mode_ ? ImVec4(0.85f, 0.72f, 0.25f, 0.80f) : ImVec4(0.65f, 0.45f, 0.05f, 0.80f);
         vspec.LineWeight = 1.3f;
-        vspec.Flags = ImPlotItemFlags_NoLegend;
+        vspec.Flags = ImPlotItemFlags_NoLegend | ImPlotItemFlags_NoFit;
         ImPlot::PlotInfLines("##CurQPix", &cur_q, 1, vspec);
 
         // Whole-Chip reference curve
@@ -3190,6 +3225,9 @@ void MasterboardApp::render_tab_pixel_inspector() {
         }
 
         ImPlot::EndPlot();
+    }
+    if (reset_tab1) {
+        applied_plot_gen_[1] = plot_reset_gen_;
     }
 
     // ---- Detailed Pixel vs Whole Chip & Region Comparison Table ----
@@ -3337,15 +3375,19 @@ void MasterboardApp::render_tab_always_dead() {
     }
 
     // ---- Histogram 1: Dead Pixels per Column (0..399) ----
+    const bool reset_tab2 = (applied_plot_gen_[2] != plot_reset_gen_);
+    const ImPlotCond plot_cond = reset_tab2 ? ImPlotCond_Always : ImPlotCond_Once;
+
     if (ImPlot::BeginPlot("Dead Pixels per Column (0-399)", ImVec2(-1.0f, 155.0f))) {
-        ImPlot::SetupAxes("Column Index", "Dead Count");
-        ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, static_cast<double>(info.n_cols), ImPlotCond_Once);
+        ImPlot::SetupAxes("Column Index", "Dead Count",
+                          ImPlotAxisFlags_None, ImPlotAxisFlags_AutoFit);
+        ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, static_cast<double>(info.n_cols), plot_cond);
 
         double ref_col = 250.0;
         ImPlotSpec rspec;
         rspec.LineColor = ImVec4(0.55f, 0.55f, 0.60f, 0.65f);
         rspec.LineWeight = 1.1f;
-        rspec.Flags = ImPlotItemFlags_NoLegend;
+        rspec.Flags = ImPlotItemFlags_NoLegend | ImPlotItemFlags_NoFit;
         ImPlot::PlotInfLines("##DeadCol250", &ref_col, 1, rspec);
 
         if (!dead_per_col_.empty()) {
@@ -3361,8 +3403,9 @@ void MasterboardApp::render_tab_always_dead() {
 
     // ---- Histogram 2: Dead Pixels per Row (0..383) ----
     if (ImPlot::BeginPlot("Dead Pixels per Row (0-383)", ImVec2(-1.0f, 155.0f))) {
-        ImPlot::SetupAxes("Row Index", "Dead Count");
-        ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, static_cast<double>(info.n_rows), ImPlotCond_Once);
+        ImPlot::SetupAxes("Row Index", "Dead Count",
+                          ImPlotAxisFlags_None, ImPlotAxisFlags_AutoFit);
+        ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, static_cast<double>(info.n_rows), plot_cond);
 
         if (!dead_per_row_.empty()) {
             ImPlotSpec bspec;
@@ -3373,6 +3416,9 @@ void MasterboardApp::render_tab_always_dead() {
                              1.0, 0.0, bspec);
         }
         ImPlot::EndPlot();
+    }
+    if (reset_tab2) {
+        applied_plot_gen_[2] = plot_reset_gen_;
     }
 
     // ---- Searchable Always-Dead Pixels Table (ImGuiListClipper) ----
@@ -3471,10 +3517,14 @@ void MasterboardApp::render_tab_profiles() {
         }
     }
 
+    const bool reset_tab3 = (applied_plot_gen_[3] != plot_reset_gen_);
+    const ImPlotCond plot_cond = reset_tab3 ? ImPlotCond_Always : ImPlotCond_Once;
+
     // ---- 1. Row Average Profile (384 Rows) ----
     if (ImPlot::BeginPlot("Row Average ToT Profile (384 Rows)", ImVec2(-1.0f, 195.0f))) {
-        ImPlot::SetupAxes("Row Index [0..383]", "Mean ToT [BC]");
-        ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, static_cast<double>(info.n_rows - 1), ImPlotCond_Once);
+        ImPlot::SetupAxes("Row Index [0..383]", "Mean ToT [BC]",
+                          ImPlotAxisFlags_None, ImPlotAxisFlags_AutoFit);
+        ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, static_cast<double>(info.n_rows - 1), plot_cond);
         ImPlot::SetupLegend(ImPlotLocation_NorthEast, ImPlotLegendFlags_None);
 
         const auto& rm = cached_chip_summary_.row_means;
@@ -3505,15 +3555,16 @@ void MasterboardApp::render_tab_profiles() {
 
     // ---- 2. Column Average Profile (400 Columns + Col 250 Reference Marker) ----
     if (ImPlot::BeginPlot("Column Average ToT Profile (400 Columns)", ImVec2(-1.0f, 195.0f))) {
-        ImPlot::SetupAxes("Column Index [0..399]", "Mean ToT [BC]");
-        ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, static_cast<double>(info.n_cols - 1), ImPlotCond_Once);
+        ImPlot::SetupAxes("Column Index [0..399]", "Mean ToT [BC]",
+                          ImPlotAxisFlags_None, ImPlotAxisFlags_AutoFit);
+        ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, static_cast<double>(info.n_cols - 1), plot_cond);
         ImPlot::SetupLegend(ImPlotLocation_NorthEast, ImPlotLegendFlags_None);
 
         double ref_col = 250.0;
         ImPlotSpec mspec;
         mspec.LineColor = ImVec4(0.82f, 0.28f, 0.28f, 0.78f);
         mspec.LineWeight = 1.3f;
-        mspec.Flags = ImPlotItemFlags_NoLegend;
+        mspec.Flags = ImPlotItemFlags_NoLegend | ImPlotItemFlags_NoFit;
         ImPlot::PlotInfLines("##Col250", &ref_col, 1, mspec);
         ImPlot::TagX(ref_col, mspec.LineColor, "Col 250");
 
@@ -3565,8 +3616,9 @@ void MasterboardApp::render_tab_profiles() {
     }
 
     if (ImPlot::BeginPlot("Multi-Charge ToT Distributions (0.1 BC Bins)", ImVec2(-1.0f, 210.0f))) {
-        ImPlot::SetupAxes("ToT [BC]", hist_as_density_ ? "Density" : "Count");
-        ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, 16.0, ImPlotCond_Once);
+        ImPlot::SetupAxes("ToT [BC]", hist_as_density_ ? "Density" : "Count",
+                          ImPlotAxisFlags_None, ImPlotAxisFlags_AutoFit);
+        ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, 16.0, plot_cond);
         ImPlot::SetupLegend(ImPlotLocation_NorthEast, ImPlotLegendFlags_None);
 
         const RegionResult& src = (multi_q_target_region_ < 0)
@@ -3593,6 +3645,9 @@ void MasterboardApp::render_tab_profiles() {
             }
         }
         ImPlot::EndPlot();
+    }
+    if (reset_tab3) {
+        applied_plot_gen_[3] = plot_reset_gen_;
     }
 }
 
