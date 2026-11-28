@@ -1,12 +1,11 @@
 """
-Independent ATLAS ITkPixV2 (RD53C) Mathematical & Numerical Verification Suite.
+Independent ATLAS ITkPixV2 (RD53C) Mathematical & Numerical Verification Suite
+for the 100% Native C++17 Desktop Application (`ITK_Masterboard.exe` / `ITK_VerifyCLI.exe`).
 
-Computes ground truth completely independently from raw CERN ROOT files using
-`uproot` + `awkward` + `numpy` (zero code shared with ITK App for ground truth),
-and verifies EVERY metric produced by:
-  A) Compiled C++14 (-O3) analytics binary (`engine/itk_fast_stats.exe`)
-  B) Python backend (`backend/root_engine.py`, both C++ accelerated and NumPy fallback)
-  C) Live threaded HTTP API (`backend/server.py`, JSON + raw Float32/Uint8 binary + exports)
+Computes ground truth COMPLETELY INDEPENDENTLY from raw CERN ROOT files using
+`uproot` + `awkward` + `numpy` (zero code shared with `ITK App`), and verifies
+EVERY metric, binary map, pixel report, and export produced by the compiled
+native C++17 core (`build/ITK_VerifyCLI.exe`, linked directly to `src/itk_core.cpp`).
 
 Run with:
     E:\\Code\\ATLAS Pixel\\.venv\\Scripts\\python.exe "E:\\Code\\ATLAS Pixel\\ITK App\\tests\\verify_math.py"
@@ -18,15 +17,11 @@ import csv
 import io
 import json
 import math
-import os
 import re
 import subprocess
 import sys
-import threading
+import tempfile
 import unittest
-import urllib.error
-import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -44,7 +39,7 @@ WORKSPACE_DIR = APP_DIR.parent
 
 SCC7_ROOT = WORKSPACE_DIR / "pixel_calib_scc7_7tot_6000e_1500Th.root"
 SCC46_ROOT = WORKSPACE_DIR / "pixel_calib_scc46_7tot_6000e_1500Th.root"
-FAST_STATS_EXE = APP_DIR / "engine" / "itk_fast_stats.exe"
+VERIFY_CLI_EXE = APP_DIR / "build" / "ITK_VerifyCLI.exe"
 
 GT_N_COLS = 400
 GT_N_ROWS = 384
@@ -56,19 +51,16 @@ GT_HIST_WIDTH = 0.1
 ABS_TOL = 1e-4
 REL_TOL = 1e-5
 
-# Ensure ITK App is importable for testing backend modules (NOT used for ground truth)
-if str(APP_DIR) not in sys.path:
-    sys.path.insert(0, str(APP_DIR))
-
 
 # ---------------------------------------------------------------------------
-# Completely Independent Ground Truth Engine (uproot + numpy ONLY)
+# Completely Independent Ground Truth Engine (uproot + awkward + numpy ONLY)
 # ---------------------------------------------------------------------------
 
 class IndependentGroundTruth:
     """
-    Loads a raw ATLAS ITkPixV2 CalibrationTree directly via uproot and builds
-    independent ground truth arrays and empirical statistics.
+    Loads a raw ATLAS ITkPixV2 CalibrationTree directly via `uproot` and computes
+    independent ground truth arrays (Raw, ZOH, least_charge, dead_mask) and
+    strictly empirical statistics without sharing a single line of code with ITK App.
     """
 
     def __init__(self, root_path: Path) -> None:
@@ -85,18 +77,17 @@ class IndependentGroundTruth:
         ak_tots = arr["tots"]
         counts = ak.to_numpy(ak.num(ak_charges)).astype(np.int64)
 
-        self.n_entries = len(pix_ids)
+        self.n_entries = int(len(pix_ids))
         self.min_vec_len = int(counts.min())
         self.max_vec_len = int(counts.max())
 
         flat_c = ak.to_numpy(ak.flatten(ak_charges)).astype(np.float64)
         flat_t = ak.to_numpy(ak.flatten(ak_tots)).astype(np.float64)
 
-        # Unique sorted charge steps (1e-3 e- quantization tolerance)
+        # Unique sorted charge steps (1e-3 e- quantization)
         q_keys = np.rint(flat_c * 1000.0).astype(np.int64)
         _, first_pos, inv = np.unique(q_keys, return_index=True, return_inverse=True)
         unique_c = flat_c[first_pos]
-        # Verify strictly increasing with spacing > 1e-3
         assert np.all(np.diff(unique_c) > 1e-3), "Unexpected near-duplicate charge steps"
 
         self.charges: np.ndarray = unique_c.astype(np.float64)
@@ -108,23 +99,21 @@ class IndependentGroundTruth:
             self.min_vec_len != self.n_charges or self.max_vec_len != self.n_charges
         )
 
-        # Explicit column-first coordinate mapping: col = pixID // 384, row = pixID % 384
+        # Exact RD53C column-first coordinate mapping: col = pixID // 384, row = pixID % 384
         pix_for_elem = np.repeat(pix_ids, counts)
         cols_for_elem = pix_for_elem // self.n_rows
         rows_for_elem = pix_for_elem % self.n_rows
-
-        # Verify round-trip pixID == col * 384 + row
         assert np.array_equal(cols_for_elem * self.n_rows + rows_for_elem, pix_for_elem)
 
-        # Raw 3D cube (n_charges, n_cols, n_rows) initialized to NaN
+        # Raw 3D cube (n_charges, 400, 384), NaN where plateau-omitted
         tot_raw = np.full((self.n_charges, self.n_cols, self.n_rows), np.nan, dtype=np.float64)
         tot_raw[inv, cols_for_elem, rows_for_elem] = flat_t
         self.tot_raw_f64: np.ndarray = tot_raw
         self.tot_raw_f32: np.ndarray = tot_raw.astype("<f4")
 
-        # Dead mask: 1 iff pixel never has ToT > 0 at any charge step
+        # Dead mask: 1 iff pixel never exhibits ToT > 0 at any charge step
         pos_mask = tot_raw > 0.0
-        has_pos = pos_mask.any(axis=0)  # (400, 384)
+        has_pos = pos_mask.any(axis=0)  # shape (400, 384)
         self.dead_mask: np.ndarray = (~has_pos).astype(np.uint8)
         self.total_dead_pixels: int = int(self.dead_mask.sum())
 
@@ -136,12 +125,12 @@ class IndependentGroundTruth:
         )
 
         # Least charge with ToT > 0 (NaN for permanently dead pixels)
-        first_pos_k = pos_mask.argmax(axis=0)  # (400, 384)
+        first_pos_k = pos_mask.argmax(axis=0)
         self.least_charge_f32: np.ndarray = np.where(
             has_pos, self.charges[first_pos_k], np.nan
         ).astype("<f4")
 
-        # Independent Zero-Order Hold (ZOH) reconstruction across charge steps
+        # Independent Zero-Order Hold (ZOH) plateau reconstruction across charge steps
         tot_zoh = np.zeros((self.n_charges, self.n_cols, self.n_rows), dtype=np.float64)
         last_val = np.zeros((self.n_cols, self.n_rows), dtype=np.float64)
         for k in range(self.n_charges):
@@ -163,6 +152,13 @@ class IndependentGroundTruth:
             return self.tot_zoh_f64
         if mode == "raw":
             return self.tot_raw_f64
+        raise ValueError(f"Unknown mode: {mode}")
+
+    def _cube_f32(self, mode: str) -> np.ndarray:
+        if mode == "zoh":
+            return self.tot_zoh_f32
+        if mode == "raw":
+            return self.tot_raw_f32
         raise ValueError(f"Unknown mode: {mode}")
 
     def step_stats(
@@ -188,8 +184,10 @@ class IndependentGroundTruth:
         sel = valid_not_nan if include_zero else active_mask
         vals = sub[sel]
         if vals.size == 0:
+            has_value = False
             mean_v = std_v = med_v = min_v = max_v = None
         else:
+            has_value = True
             mean_v = float(np.mean(vals))
             std_v = float(np.std(vals, ddof=0))
             med_v = float(np.median(vals))
@@ -199,6 +197,7 @@ class IndependentGroundTruth:
         return {
             "charge_idx": charge_idx,
             "charge": float(self.charges[charge_idx]),
+            "has_value": has_value,
             "mean": mean_v,
             "std": std_v,
             "median": med_v,
@@ -210,6 +209,46 @@ class IndependentGroundTruth:
             "hit_eff_pct": hit_eff_pct,
         }
 
+    def detailed_stats(
+        self,
+        col_min: int,
+        col_max: int,
+        row_min: int,
+        row_max: int,
+        charge_idx: int,
+        mode: str,
+        include_zero: bool,
+    ) -> Dict[str, Any]:
+        summary = self.step_stats(col_min, col_max, row_min, row_max, charge_idx, mode, include_zero)
+        sub = self._cube(mode)[charge_idx, col_min : col_max + 1, row_min : row_max + 1]
+        n_c = col_max - col_min + 1
+        n_r = row_max - row_min + 1
+        sel = (~np.isnan(sub)) if include_zero else ((~np.isnan(sub)) & (sub > 0.0))
+        vals = sub[sel]
+
+        h_counts, _ = np.histogram(vals, bins=GT_HIST_EDGES)
+        h_total = int(h_counts.sum())
+        if h_total > 0:
+            h_density = (h_counts.astype(np.float64) / (h_total * GT_HIST_WIDTH)).tolist()
+        else:
+            h_density = [0.0] * GT_HIST_BINS
+
+        row_means: List[Optional[float]] = []
+        for ri in range(n_r):
+            r_sel = sel[:, ri]
+            row_means.append(float(np.mean(sub[r_sel, ri])) if np.any(r_sel) else None)
+
+        col_means: List[Optional[float]] = []
+        for ci in range(n_c):
+            c_sel = sel[ci, :]
+            col_means.append(float(np.mean(sub[ci, c_sel])) if np.any(c_sel) else None)
+
+        summary["hist_counts"] = [int(x) for x in h_counts.tolist()]
+        summary["hist_density"] = h_density
+        summary["row_means"] = row_means
+        summary["col_means"] = col_means
+        return summary
+
     def region_stats(
         self,
         region: Dict[str, Any],
@@ -219,48 +258,19 @@ class IndependentGroundTruth:
     ) -> Dict[str, Any]:
         c0, c1 = int(region["col_min"]), int(region["col_max"])
         r0, r1 = int(region["row_min"]), int(region["row_max"])
-        n_c = c1 - c0 + 1
-        n_r = r1 - r0 + 1
-        n_pix = n_c * n_r
+        n_pix = (c1 - c0 + 1) * (r1 - r0 + 1)
         n_dead = int(self.dead_mask[c0 : c1 + 1, r0 : r1 + 1].sum())
 
         full_curve = [
             self.step_stats(c0, c1, r0, r1, k, mode, include_zero)
             for k in range(self.n_charges)
         ]
-
-        cube = self._cube(mode)
-        at_charges: List[Dict[str, Any]] = []
-        for k in charge_indices:
-            summary = dict(full_curve[k])
-            sub = cube[k, c0 : c1 + 1, r0 : r1 + 1]
-            sel = (~np.isnan(sub)) if include_zero else ((~np.isnan(sub)) & (sub > 0.0))
-            vals = sub[sel]
-
-            h_counts, _ = np.histogram(vals, bins=GT_HIST_EDGES)
-            h_total = int(h_counts.sum())
-            if h_total > 0:
-                h_density = (h_counts.astype(np.float64) / (h_total * GT_HIST_WIDTH)).tolist()
-            else:
-                h_density = [0.0] * GT_HIST_BINS
-
-            row_means: List[Optional[float]] = []
-            for ri in range(n_r):
-                r_sel = sel[:, ri]
-                row_means.append(float(np.mean(sub[r_sel, ri])) if np.any(r_sel) else None)
-
-            col_means: List[Optional[float]] = []
-            for ci in range(n_c):
-                c_sel = sel[ci, :]
-                col_means.append(float(np.mean(sub[ci, c_sel])) if np.any(c_sel) else None)
-
-            summary["hist_counts"] = [int(x) for x in h_counts.tolist()]
-            summary["hist_density"] = h_density
-            summary["row_means"] = row_means
-            summary["col_means"] = col_means
-            at_charges.append(summary)
-
+        at_charges = [
+            self.detailed_stats(c0, c1, r0, r1, k, mode, include_zero)
+            for k in charge_indices
+        ]
         return {
+            "name": region["name"],
             "col_min": c0,
             "col_max": c1,
             "row_min": r0,
@@ -279,1030 +289,1076 @@ class IndependentGroundTruth:
         include_zero: bool,
     ) -> Dict[str, Any]:
         reg_results = [
-            {
-                "id": reg.get("id", f"region_{i}"),
-                "name": reg.get("name", f"Region {i + 1}"),
-                **self.region_stats(reg, charge_indices, mode, include_zero),
-            }
-            for i, reg in enumerate(regions)
+            self.region_stats(reg, charge_indices, mode, include_zero)
+            for reg in regions
         ]
-
-        pairwise: Dict[str, List[Dict[str, Any]]] = {}
+        pairwise: List[Dict[str, Any]] = []
         for q_pos, k in enumerate(charge_indices):
-            pairs: List[Dict[str, Any]] = []
             for i in range(len(reg_results)):
-                ma = reg_results[i]["at_charges"][q_pos]["mean"]
+                sa = reg_results[i]["at_charges"][q_pos]
                 for j in range(i + 1, len(reg_results)):
-                    mb = reg_results[j]["at_charges"][q_pos]["mean"]
-                    if ma is not None and mb is not None:
+                    sb = reg_results[j]["at_charges"][q_pos]
+                    if sa["has_value"] and sb["has_value"]:
+                        valid = True
+                        ma = sa["mean"]
+                        mb = sb["mean"]
                         delta = mb - ma
                         if ma != 0.0:
+                            ratio_valid = True
                             ratio = mb / ma
                             pct_offset = (ratio - 1.0) * 100.0
                         else:
+                            ratio_valid = False
                             ratio = None
                             pct_offset = None
                     else:
-                        delta = None
-                        ratio = None
-                        pct_offset = None
-                    pairs.append(
+                        valid = False
+                        ma = mb = delta = None
+                        ratio_valid = False
+                        ratio = pct_offset = None
+                    pairwise.append(
                         {
                             "charge_idx": k,
                             "charge": float(self.charges[k]),
-                            "region_a_id": reg_results[i]["id"],
-                            "region_b_id": reg_results[j]["id"],
+                            "idx_a": i,
+                            "idx_b": j,
+                            "name_a": reg_results[i]["name"],
+                            "name_b": reg_results[j]["name"],
+                            "valid": valid,
                             "mean_a": ma,
                             "mean_b": mb,
                             "delta": delta,
+                            "ratio_valid": ratio_valid,
                             "ratio": ratio,
                             "pct_offset": pct_offset,
                         }
                     )
-            pairwise[str(k)] = pairs
-
         return {"regions": reg_results, "pairwise": pairwise}
 
+    def inspect_pixels(
+        self,
+        pixels: Sequence[Tuple[int, int]],
+        charge_indices: Sequence[int],
+        regions: Sequence[Dict[str, Any]],
+        mode: str,
+        include_zero: bool,
+    ) -> List[Dict[str, Any]]:
+        chip_stats = [
+            self.step_stats(0, self.n_cols - 1, 0, self.n_rows - 1, k, mode, include_zero)
+            for k in charge_indices
+        ]
+        reg_stats = [
+            [
+                self.step_stats(
+                    int(r["col_min"]),
+                    int(r["col_max"]),
+                    int(r["row_min"]),
+                    int(r["row_max"]),
+                    k,
+                    mode,
+                    include_zero,
+                )
+                for r in regions
+            ]
+            for k in charge_indices
+        ]
+
+        def vs_target(name: str, st: Dict[str, Any], has_tot: bool, tot_val: Optional[float]) -> Dict[str, Any]:
+            has_target = st["has_value"]
+            t_mean = st["mean"] if has_target else None
+            t_std = st["std"] if has_target else None
+            if has_tot and has_target:
+                has_delta = True
+                delta = float(tot_val) - float(t_mean)
+                if t_std is not None and t_std > 0.0:
+                    has_z = True
+                    zscore = delta / float(t_std)
+                else:
+                    has_z = False
+                    zscore = None
+            else:
+                has_delta = False
+                delta = None
+                has_z = False
+                zscore = None
+            return {
+                "target_name": name,
+                "has_target": has_target,
+                "target_mean": t_mean,
+                "target_std": t_std,
+                "has_delta": has_delta,
+                "delta": delta,
+                "has_zscore": has_z,
+                "zscore": zscore,
+            }
+
+        reports: List[Dict[str, Any]] = []
+        for col, row in pixels:
+            pid = col * self.n_rows + row
+            is_dead = bool(self.dead_mask[col, row] != 0)
+            lc = float(self.least_charge_f32[col, row])
+            has_lc = math.isfinite(lc)
+            curve_zoh = [
+                None if not math.isfinite(float(v)) else float(v)
+                for v in self.tot_zoh_f32[:, col, row]
+            ]
+            curve_raw = [
+                None if not math.isfinite(float(v)) else float(v)
+                for v in self.tot_raw_f32[:, col, row]
+            ]
+
+            at_charges: List[Dict[str, Any]] = []
+            for qi, k in enumerate(charge_indices):
+                val = curve_zoh[k] if mode == "zoh" else curve_raw[k]
+                has_tot = val is not None
+                at_charges.append(
+                    {
+                        "charge_idx": k,
+                        "charge": float(self.charges[k]),
+                        "has_tot": has_tot,
+                        "tot": val,
+                        "vs_chip": vs_target("Whole Chip", chip_stats[qi], has_tot, val),
+                        "vs_regions": [
+                            vs_target(regions[ri]["name"], reg_stats[qi][ri], has_tot, val)
+                            for ri in range(len(regions))
+                        ],
+                    }
+                )
+
+            reports.append(
+                {
+                    "pix_id": pid,
+                    "col": col,
+                    "row": row,
+                    "is_dead_all_pulses": is_dead,
+                    "has_least_charge": has_lc,
+                    "least_charge": lc if has_lc else None,
+                    "curve_zoh": curve_zoh,
+                    "curve_raw": curve_raw,
+                    "at_charges": at_charges,
+                }
+            )
+        return reports
+
 
 # ---------------------------------------------------------------------------
-# HTTP Client Helpers (stdlib urllib only)
+# Compiled Native C++17 CLI Invoker (`build/ITK_VerifyCLI.exe`)
 # ---------------------------------------------------------------------------
 
-def http_get_json(base_url: str, path: str) -> Tuple[int, Dict[str, str], Any]:
-    req = urllib.request.Request(base_url + path, method="GET")
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        raw = resp.read()
-        return resp.status, dict(resp.headers.items()), json.loads(raw.decode("utf-8"))
-
-
-def http_get_bytes(base_url: str, path: str) -> Tuple[int, Dict[str, str], bytes]:
-    req = urllib.request.Request(base_url + path, method="GET")
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        raw = resp.read()
-        return resp.status, dict(resp.headers.items()), raw
-
-
-def http_post_json(base_url: str, path: str, payload: Dict[str, Any]) -> Tuple[int, Dict[str, str], Any]:
-    data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        base_url + path,
-        data=data,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        raw = resp.read()
-        return resp.status, dict(resp.headers.items()), json.loads(raw.decode("utf-8"))
-
-
-def http_post_bytes(base_url: str, path: str, payload: Dict[str, Any]) -> Tuple[int, Dict[str, str], bytes]:
-    data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        base_url + path,
-        data=data,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        raw = resp.read()
-        return resp.status, dict(resp.headers.items()), raw
-
-
-# ---------------------------------------------------------------------------
-# Direct C++ Engine Subprocess Invoker
-# ---------------------------------------------------------------------------
-
-def run_cpp_fast_stats(
-    bin_path: Path,
-    regions: Sequence[Dict[str, Any]],
-    charge_indices: Sequence[int],
-    mode: str,
-    include_zero: bool,
+def run_verify_cli(
+    root_path: Path,
+    mode: str = "zoh",
+    include_zero: bool = False,
+    charge_indices: Sequence[int] = (16,),
+    regions: Sequence[Dict[str, Any]] = (),
+    pixels: Sequence[Tuple[int, int]] = (),
+    dump_maps: Sequence[Tuple[int, Path]] = (),
+    dump_least: Optional[Path] = None,
+    dump_dead: Optional[Path] = None,
+    export_macro: Optional[Path] = None,
+    export_csv: Optional[Path] = None,
+    force_rebuild: bool = False,
 ) -> Dict[str, Any]:
-    reg_str = ",".join(
-        f"{int(r['col_min'])}:{int(r['col_max'])}:{int(r['row_min'])}:{int(r['row_max'])}"
-        for r in regions
-    )
-    cmd = [
-        str(FAST_STATS_EXE),
-        "--bin",
-        str(bin_path),
+    if not VERIFY_CLI_EXE.is_file():
+        raise FileNotFoundError(f"Compiled native C++17 CLI not found: {VERIFY_CLI_EXE}")
+
+    cmd: List[str] = [
+        str(VERIFY_CLI_EXE),
+        "--file",
+        str(root_path),
         "--mode",
         mode,
         "--include-zero",
         "1" if include_zero else "0",
         "--charges",
         ",".join(str(int(k)) for k in charge_indices),
-        "--regions",
-        reg_str,
-        "--out-json",
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=60)
+    if regions:
+        reg_spec = ",".join(
+            f"{r['name']}:{int(r['col_min'])}:{int(r['col_max'])}:{int(r['row_min'])}:{int(r['row_max'])}"
+            for r in regions
+        )
+        cmd.extend(["--regions", reg_spec])
+    if pixels:
+        pix_spec = ",".join(f"{int(c)}:{int(r)}" for c, r in pixels)
+        cmd.extend(["--pixels", pix_spec])
+    for idx, out_path in dump_maps:
+        cmd.extend(["--dump-map", f"{int(idx)}:{out_path}"])
+    if dump_least is not None:
+        cmd.extend(["--dump-least", str(dump_least)])
+    if dump_dead is not None:
+        cmd.extend(["--dump-dead", str(dump_dead)])
+    if export_macro is not None:
+        cmd.extend(["--export-macro", str(export_macro)])
+    if export_csv is not None:
+        cmd.extend(["--export-csv", str(export_csv)])
+    if force_rebuild:
+        cmd.append("--force-rebuild")
+
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=120)
     if proc.returncode != 0:
-        raise RuntimeError(f"itk_fast_stats.exe failed ({proc.returncode}): {proc.stderr}")
+        raise RuntimeError(
+            f"ITK_VerifyCLI.exe failed (exit={proc.returncode})\n"
+            f"CMD: {' '.join(cmd)}\nSTDERR:\n{proc.stderr}"
+        )
     return json.loads(proc.stdout)
 
 
 # ---------------------------------------------------------------------------
-# Numerical Error Tracker & Assertions
+# Numerical Error & Check Counter Tracker
 # ---------------------------------------------------------------------------
 
 class ErrorTracker:
     def __init__(self) -> None:
         self.max_abs_err: float = 0.0
         self.max_abs_label: str = ""
-        self.checks_passed: int = 0
+        self.csv_max_abs_err: float = 0.0
+        self.csv_max_abs_label: str = ""
+        self.float_checks: int = 0
+        self.exact_checks: int = 0
 
-    def record(self, actual: Optional[float], expected: Optional[float], label: str) -> None:
+    @property
+    def total_checks(self) -> int:
+        return self.float_checks + self.exact_checks
+
+    def check_float(
+        self,
+        actual: Optional[float],
+        expected: Optional[float],
+        label: str,
+        abs_tol: float = ABS_TOL,
+        rel_tol: float = REL_TOL,
+        track_max: bool = True,
+        is_csv: bool = False,
+    ) -> None:
         if expected is None:
             if actual is not None:
                 raise AssertionError(f"[{label}] Expected None, got {actual!r}")
-            self.checks_passed += 1
+            self.exact_checks += 1
             return
         if actual is None:
             raise AssertionError(f"[{label}] Expected {expected!r}, got None")
         diff = abs(float(actual) - float(expected))
-        tol = max(ABS_TOL, REL_TOL * abs(float(expected)))
+        tol = max(abs_tol, rel_tol * abs(float(expected)))
         if diff > tol:
             raise AssertionError(
                 f"[{label}] Numerical mismatch: actual={actual:.12g}, "
                 f"expected={expected:.12g}, abs_diff={diff:.3e} > tol={tol:.3e}"
             )
-        if diff > self.max_abs_err:
-            self.max_abs_err = diff
-            self.max_abs_label = label
-        self.checks_passed += 1
+        if track_max:
+            if is_csv:
+                if diff > self.csv_max_abs_err:
+                    self.csv_max_abs_err = diff
+                    self.csv_max_abs_label = label
+            else:
+                if diff > self.max_abs_err:
+                    self.max_abs_err = diff
+                    self.max_abs_label = label
+        self.float_checks += 1
+
+    def check_exact(self, actual: Any, expected: Any, label: str) -> None:
+        if actual != expected:
+            raise AssertionError(f"[{label}] Exact mismatch: actual={actual!r} != expected={expected!r}")
+        self.exact_checks += 1
 
 
 # ---------------------------------------------------------------------------
-# Main Verification Test Suite
+# Shared Comparison Helpers
 # ---------------------------------------------------------------------------
 
-class TestITKAppMathVerification(unittest.TestCase):
+def compare_step_stats(
+    tracker: ErrorTracker,
+    actual: Dict[str, Any],
+    expected: Dict[str, Any],
+    prefix: str,
+) -> None:
+    tracker.check_exact(actual["charge_idx"], expected["charge_idx"], f"{prefix}.charge_idx")
+    tracker.check_float(actual["charge"], expected["charge"], f"{prefix}.charge")
+    tracker.check_exact(actual["has_value"], expected["has_value"], f"{prefix}.has_value")
+    tracker.check_exact(actual["active_count"], expected["active_count"], f"{prefix}.active_count")
+    tracker.check_exact(actual["zero_count"], expected["zero_count"], f"{prefix}.zero_count")
+    tracker.check_exact(actual["missing_count"], expected["missing_count"], f"{prefix}.missing_count")
+    tracker.check_float(actual["hit_eff_pct"], expected["hit_eff_pct"], f"{prefix}.hit_eff_pct")
+    for field in ("mean", "std", "median", "min", "max"):
+        tracker.check_float(actual[field], expected[field], f"{prefix}.{field}")
+
+
+def compare_detailed_stats(
+    tracker: ErrorTracker,
+    actual: Dict[str, Any],
+    expected: Dict[str, Any],
+    prefix: str,
+) -> None:
+    compare_step_stats(tracker, actual, expected, prefix)
+
+    # Exact 160-bin integer histogram equality
+    tracker.check_exact(len(actual["hist_counts"]), GT_HIST_BINS, f"{prefix}.hist_counts.len")
+    tracker.check_exact(actual["hist_counts"], expected["hist_counts"], f"{prefix}.hist_counts")
+
+    # Density check + normalization integral (sum * 0.1 == 1.0 when non-empty)
+    tracker.check_exact(len(actual["hist_density"]), GT_HIST_BINS, f"{prefix}.hist_density.len")
+    h_total = sum(expected["hist_counts"])
+    for bi in range(GT_HIST_BINS):
+        tracker.check_float(
+            actual["hist_density"][bi],
+            expected["hist_density"][bi],
+            f"{prefix}.hist_density[{bi}]",
+        )
+    dens_integral = float(sum(actual["hist_density"]) * GT_HIST_WIDTH)
+    expected_integral = 1.0 if h_total > 0 else 0.0
+    tracker.check_float(dens_integral, expected_integral, f"{prefix}.hist_density_integral")
+
+    # Row & column profiles
+    tracker.check_exact(len(actual["row_means"]), len(expected["row_means"]), f"{prefix}.row_means.len")
+    for ri, (av, ev) in enumerate(zip(actual["row_means"], expected["row_means"])):
+        tracker.check_float(av, ev, f"{prefix}.row_means[{ri}]")
+
+    tracker.check_exact(len(actual["col_means"]), len(expected["col_means"]), f"{prefix}.col_means.len")
+    for ci, (av, ev) in enumerate(zip(actual["col_means"], expected["col_means"])):
+        tracker.check_float(av, ev, f"{prefix}.col_means[{ci}]")
+
+
+def compare_pairwise(
+    tracker: ErrorTracker,
+    actual_list: Sequence[Dict[str, Any]],
+    expected_list: Sequence[Dict[str, Any]],
+    prefix: str,
+) -> None:
+    tracker.check_exact(len(actual_list), len(expected_list), f"{prefix}.len")
+    for i, (ap, ep) in enumerate(zip(actual_list, expected_list)):
+        lbl = f"{prefix}[{i}]({ep['name_a']}_vs_{ep['name_b']}@idx{ep['charge_idx']})"
+        tracker.check_exact(ap["charge_idx"], ep["charge_idx"], f"{lbl}.charge_idx")
+        tracker.check_float(ap["charge"], ep["charge"], f"{lbl}.charge")
+        tracker.check_exact(ap["idx_a"], ep["idx_a"], f"{lbl}.idx_a")
+        tracker.check_exact(ap["idx_b"], ep["idx_b"], f"{lbl}.idx_b")
+        tracker.check_exact(ap["name_a"], ep["name_a"], f"{lbl}.name_a")
+        tracker.check_exact(ap["name_b"], ep["name_b"], f"{lbl}.name_b")
+        tracker.check_exact(ap["valid"], ep["valid"], f"{lbl}.valid")
+        tracker.check_float(ap["mean_a"], ep["mean_a"], f"{lbl}.mean_a")
+        tracker.check_float(ap["mean_b"], ep["mean_b"], f"{lbl}.mean_b")
+        tracker.check_float(ap["delta"], ep["delta"], f"{lbl}.delta")
+        tracker.check_exact(ap["ratio_valid"], ep["ratio_valid"], f"{lbl}.ratio_valid")
+        tracker.check_float(ap["ratio"], ep["ratio"], f"{lbl}.ratio")
+        tracker.check_float(ap["pct_offset"], ep["pct_offset"], f"{lbl}.pct_offset")
+
+
+def compare_pixel_vs_target(
+    tracker: ErrorTracker,
+    actual: Dict[str, Any],
+    expected: Dict[str, Any],
+    prefix: str,
+) -> None:
+    tracker.check_exact(actual["target_name"], expected["target_name"], f"{prefix}.target_name")
+    tracker.check_exact(actual["has_target"], expected["has_target"], f"{prefix}.has_target")
+    tracker.check_float(actual["target_mean"], expected["target_mean"], f"{prefix}.target_mean")
+    tracker.check_float(actual["target_std"], expected["target_std"], f"{prefix}.target_std")
+    tracker.check_exact(actual["has_delta"], expected["has_delta"], f"{prefix}.has_delta")
+    tracker.check_float(actual["delta"], expected["delta"], f"{prefix}.delta")
+    tracker.check_exact(actual["has_zscore"], expected["has_zscore"], f"{prefix}.has_zscore")
+    tracker.check_float(actual["zscore"], expected["zscore"], f"{prefix}.zscore")
+
+
+def compare_pixel_reports(
+    tracker: ErrorTracker,
+    actual_list: Sequence[Dict[str, Any]],
+    expected_list: Sequence[Dict[str, Any]],
+    prefix: str,
+) -> None:
+    tracker.check_exact(len(actual_list), len(expected_list), f"{prefix}.len")
+    for ap, ep in zip(actual_list, expected_list):
+        plbl = f"{prefix}.pix({ep['col']},{ep['row']})"
+        tracker.check_exact(ap["pix_id"], ep["pix_id"], f"{plbl}.pix_id")
+        tracker.check_exact(ap["col"], ep["col"], f"{plbl}.col")
+        tracker.check_exact(ap["row"], ep["row"], f"{plbl}.row")
+        tracker.check_exact(ap["col"] * GT_N_ROWS + ap["row"], ap["pix_id"], f"{plbl}.coord_roundtrip")
+        tracker.check_exact(ap["is_dead_all_pulses"], ep["is_dead_all_pulses"], f"{plbl}.is_dead")
+        tracker.check_exact(ap["has_least_charge"], ep["has_least_charge"], f"{plbl}.has_least_charge")
+        tracker.check_float(ap["least_charge"], ep["least_charge"], f"{plbl}.least_charge")
+
+        tracker.check_exact(len(ap["curve_zoh"]), len(ep["curve_zoh"]), f"{plbl}.curve_zoh.len")
+        for k, (av, ev) in enumerate(zip(ap["curve_zoh"], ep["curve_zoh"])):
+            tracker.check_float(av, ev, f"{plbl}.curve_zoh[{k}]")
+
+        tracker.check_exact(len(ap["curve_raw"]), len(ep["curve_raw"]), f"{plbl}.curve_raw.len")
+        for k, (av, ev) in enumerate(zip(ap["curve_raw"], ep["curve_raw"])):
+            tracker.check_float(av, ev, f"{plbl}.curve_raw[{k}]")
+
+        tracker.check_exact(len(ap["at_charges"]), len(ep["at_charges"]), f"{plbl}.at_charges.len")
+        for aq, eq in zip(ap["at_charges"], ep["at_charges"]):
+            qlbl = f"{plbl}@idx{eq['charge_idx']}"
+            tracker.check_exact(aq["charge_idx"], eq["charge_idx"], f"{qlbl}.charge_idx")
+            tracker.check_float(aq["charge"], eq["charge"], f"{qlbl}.charge")
+            tracker.check_exact(aq["has_tot"], eq["has_tot"], f"{qlbl}.has_tot")
+            tracker.check_float(aq["tot"], eq["tot"], f"{qlbl}.tot")
+            compare_pixel_vs_target(tracker, aq["vs_chip"], eq["vs_chip"], f"{qlbl}.vs_chip")
+            tracker.check_exact(
+                len(aq["vs_regions"]), len(eq["vs_regions"]), f"{qlbl}.vs_regions.len"
+            )
+            for ri, (ar, er) in enumerate(zip(aq["vs_regions"], eq["vs_regions"])):
+                compare_pixel_vs_target(tracker, ar, er, f"{qlbl}.vs_regions[{ri}]")
+
+
+def assert_float32_bit_exact(
+    tracker: ErrorTracker,
+    actual_bytes: bytes,
+    expected_f32: np.ndarray,
+    label: str,
+) -> None:
+    expected_bytes_len = expected_f32.size * 4
+    tracker.check_exact(len(actual_bytes), expected_bytes_len, f"{label}.byte_len")
+    actual = np.frombuffer(actual_bytes, dtype="<f4").reshape(expected_f32.shape)
+    exp = np.ascontiguousarray(expected_f32, dtype="<f4")
+
+    nan_actual = np.isnan(actual)
+    nan_exp = np.isnan(exp)
+    if not np.array_equal(nan_actual, nan_exp):
+        n_diff = int(np.sum(nan_actual != nan_exp))
+        raise AssertionError(f"[{label}] NaN mask mismatch on {n_diff} pixels")
+    tracker.exact_checks += 1
+
+    fin = ~nan_exp
+    a_bits = actual[fin].view(np.uint32)
+    e_bits = exp[fin].view(np.uint32)
+    # Normalize -0.0f to +0.0f before bit comparison (both represent exact 0.0)
+    a_bits = np.where(a_bits == np.uint32(0x80000000), np.uint32(0), a_bits)
+    e_bits = np.where(e_bits == np.uint32(0x80000000), np.uint32(0), e_bits)
+    if not np.array_equal(a_bits, e_bits):
+        bad = np.nonzero(a_bits != e_bits)[0]
+        first = int(bad[0])
+        raise AssertionError(
+            f"[{label}] Float32 bit mismatch on {len(bad)} finite pixels; "
+            f"first finite idx={first}: actual={actual[fin][first]!r} (0x{int(a_bits[first]):08x}) "
+            f"vs expected={exp[fin][first]!r} (0x{int(e_bits[first]):08x})"
+        )
+    tracker.exact_checks += int(expected_f32.size)
+
+
+# ---------------------------------------------------------------------------
+# Verification Test Suite
+# ---------------------------------------------------------------------------
+
+SCC7_REGIONS: List[Dict[str, Any]] = [
+    {"name": "WholeChip", "col_min": 0, "col_max": 399, "row_min": 0, "row_max": 383},
+    {"name": "Cols0_249", "col_min": 0, "col_max": 249, "row_min": 0, "row_max": 383},
+    {"name": "Cols250_399", "col_min": 250, "col_max": 399, "row_min": 0, "row_max": 383},
+    {"name": "CustomBox", "col_min": 100, "col_max": 150, "row_min": 50, "row_max": 120},
+    {"name": "Even2Pix", "col_min": 0, "col_max": 1, "row_min": 0, "row_max": 0},
+    {"name": "SingleActive", "col_min": 0, "col_max": 0, "row_min": 0, "row_max": 0},
+    {"name": "SingleDead", "col_min": 5, "col_max": 5, "row_min": 139, "row_max": 139},
+]
+
+SCC46_REGIONS: List[Dict[str, Any]] = [
+    {"name": "WholeChip", "col_min": 0, "col_max": 399, "row_min": 0, "row_max": 383},
+    {"name": "Zone1_R0_129", "col_min": 0, "col_max": 399, "row_min": 0, "row_max": 129},
+    {"name": "Zone2_R130_179", "col_min": 0, "col_max": 399, "row_min": 130, "row_max": 179},
+    {"name": "Zone3_R180_330", "col_min": 0, "col_max": 399, "row_min": 180, "row_max": 330},
+    {"name": "Zone4_R331_383", "col_min": 0, "col_max": 399, "row_min": 331, "row_max": 383},
+]
+
+
+class TestNativeITKCoreVerification(unittest.TestCase):
     gt_scc7: IndependentGroundTruth
     gt_scc46: IndependentGroundTruth
-    ds_scc7: Any
-    ds_scc46: Any
-    server: Any
-    server_thread: threading.Thread
-    base_url: str
     tracker: ErrorTracker
+    audit_files_scanned: int = 0
+    audit_fit_hits: int = 0
 
     @classmethod
     def setUpClass(cls) -> None:
         cls.tracker = ErrorTracker()
-        assert FAST_STATS_EXE.is_file(), f"Missing compiled C++ binary: {FAST_STATS_EXE}"
-
-        print("\n[Setup] Loading completely independent uproot ground truth...")
         cls.gt_scc7 = IndependentGroundTruth(SCC7_ROOT)
         cls.gt_scc46 = IndependentGroundTruth(SCC46_ROOT)
 
-        print("[Setup] Loading ITKDataset via backend.root_engine...")
-        from backend import root_engine, server as srv_mod
-
-        cls.ds_scc7 = root_engine.load_root_file(SCC7_ROOT, force_rebuild=False)
-        cls.ds_scc46 = root_engine.load_root_file(SCC46_ROOT, force_rebuild=False)
-
-        # Start live HTTP API on an ephemeral port
-        cls.server, host, port = srv_mod.create_server("127.0.0.1", 0)
-        assert port > 0, f"Expected ephemeral port > 0, got {port}"
-        cls.base_url = f"http://{host}:{port}"
-        cls.server_thread = threading.Thread(
-            target=cls.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
-        )
-        cls.server_thread.start()
-        print(f"[Setup] Live HTTP server started on {cls.base_url}")
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        if getattr(cls, "server", None) is not None:
-            cls.server.shutdown()
-            cls.server.server_close()
-        if getattr(cls, "server_thread", None) is not None:
-            cls.server_thread.join(timeout=5.0)
-        if getattr(cls, "ds_scc7", None) is not None:
-            cls.ds_scc7.close()
-        if getattr(cls, "ds_scc46", None) is not None:
-            cls.ds_scc46.close()
-        print(
-            f"\n[Summary] Total float assertions passed: {cls.tracker.checks_passed:,} | "
-            f"Max abs diff vs independent uproot GT: {cls.tracker.max_abs_err:.3e} "
-            f"({cls.tracker.max_abs_label})"
-        )
-
-    # --- Reusable strict comparison helpers ---
-
-    def _assert_step_equal(self, actual: Dict[str, Any], expected: Dict[str, Any], ctx: str) -> None:
-        self.assertEqual(int(actual["charge_idx"]), int(expected["charge_idx"]), f"{ctx}.charge_idx")
-        self.tracker.record(actual["charge"], expected["charge"], f"{ctx}.charge")
-        self.assertEqual(int(actual["active_count"]), int(expected["active_count"]), f"{ctx}.active_count")
-        self.assertEqual(int(actual["zero_count"]), int(expected["zero_count"]), f"{ctx}.zero_count")
-        self.assertEqual(int(actual["missing_count"]), int(expected["missing_count"]), f"{ctx}.missing_count")
-        for key in ("mean", "std", "median", "min", "max", "hit_eff_pct"):
-            self.tracker.record(actual[key], expected[key], f"{ctx}.{key}")
-
-    def _assert_region_equal(
-        self, actual: Dict[str, Any], expected: Dict[str, Any], ctx: str
-    ) -> None:
-        for ikey in ("col_min", "col_max", "row_min", "row_max", "n_pixels", "n_dead_all_pulses"):
-            self.assertEqual(int(actual[ikey]), int(expected[ikey]), f"{ctx}.{ikey}")
-
-        # Full curve across ALL 51 charges
-        self.assertEqual(len(actual["full_curve"]), len(expected["full_curve"]), f"{ctx}.full_curve.len")
-        for k, (a_st, e_st) in enumerate(zip(actual["full_curve"], expected["full_curve"])):
-            self._assert_step_equal(a_st, e_st, f"{ctx}.full_curve[{k}]")
-
-        # Detailed at_charges (summary, 160-bin histograms, row & col profiles)
-        self.assertEqual(len(actual["at_charges"]), len(expected["at_charges"]), f"{ctx}.at_charges.len")
-        for qi, (a_ac, e_ac) in enumerate(zip(actual["at_charges"], expected["at_charges"])):
-            qctx = f"{ctx}.at_charges[{qi}](k={e_ac['charge_idx']})"
-            self._assert_step_equal(a_ac, e_ac, qctx)
-
-            # Exact integer equality on all 160 histogram bins!
-            self.assertEqual(len(a_ac["hist_counts"]), GT_HIST_BINS, f"{qctx}.hist_counts.len")
-            self.assertEqual(a_ac["hist_counts"], e_ac["hist_counts"], f"{qctx}.hist_counts exact mismatch")
-
-            # Histogram density normalization & bin-by-bin equality
-            self.assertEqual(len(a_ac["hist_density"]), GT_HIST_BINS, f"{qctx}.hist_density.len")
-            for b, (ad, ed) in enumerate(zip(a_ac["hist_density"], e_ac["hist_density"])):
-                self.tracker.record(ad, ed, f"{qctx}.hist_density[{b}]")
-            if sum(a_ac["hist_counts"]) > 0:
-                area = sum(a_ac["hist_density"]) * GT_HIST_WIDTH
-                self.assertAlmostEqual(area, 1.0, places=5, msg=f"{qctx}.hist_density area != 1.0")
-            else:
-                self.assertEqual(sum(a_ac["hist_density"]), 0.0, f"{qctx}.hist_density should be 0")
-
-            # Row means
-            self.assertEqual(len(a_ac["row_means"]), len(e_ac["row_means"]), f"{qctx}.row_means.len")
-            for ri, (ar, er) in enumerate(zip(a_ac["row_means"], e_ac["row_means"])):
-                self.tracker.record(ar, er, f"{qctx}.row_means[{ri}]")
-
-            # Column means
-            self.assertEqual(len(a_ac["col_means"]), len(e_ac["col_means"]), f"{qctx}.col_means.len")
-            for ci, (ac_v, ec_v) in enumerate(zip(a_ac["col_means"], e_ac["col_means"])):
-                self.tracker.record(ac_v, ec_v, f"{qctx}.col_means[{ci}]")
-
-    def _assert_pairwise_equal(
-        self, actual_pw: Dict[str, List[Dict[str, Any]]], expected_pw: Dict[str, List[Dict[str, Any]]], ctx: str
-    ) -> None:
-        self.assertEqual(set(actual_pw.keys()), set(expected_pw.keys()), f"{ctx}.pairwise keys")
-        for qk, e_list in expected_pw.items():
-            a_list = actual_pw[qk]
-            self.assertEqual(len(a_list), len(e_list), f"{ctx}.pairwise[{qk}].len")
-            for idx, (ap, ep) in enumerate(zip(a_list, e_list)):
-                pctx = f"{ctx}.pairwise[{qk}][{idx}]({ep['region_a_id']}->{ep['region_b_id']})"
-                self.assertEqual(ap["region_a_id"], ep["region_a_id"], pctx)
-                self.assertEqual(ap["region_b_id"], ep["region_b_id"], pctx)
-                for fkey in ("mean_a", "mean_b", "delta", "ratio", "pct_offset"):
-                    self.tracker.record(ap[fkey], ep[fkey], f"{pctx}.{fkey}")
-
-    def _load_over_http(self, root_path: Path) -> Dict[str, Any]:
-        status, _, body = http_post_json(
-            self.base_url, "/api/load", {"path": str(root_path), "force_rebuild": False}
-        )
-        self.assertEqual(status, 200)
-        self.assertTrue(body["loaded"])
-        return body
-
-    # -----------------------------------------------------------------------
-    # TEST 1: Scc7 Geometry, Coordinate Mapping & Exact 15 Dead Pixels
-    # -----------------------------------------------------------------------
-
+    # ------------------------------------------------------------------
+    # 1. Scc7 Geometry, Plateau Compression & Exact 15 Dead Pixels
+    # ------------------------------------------------------------------
     def test_01_scc7_geometry_and_dead_pixels(self) -> None:
         gt = self.gt_scc7
-        ds = self.ds_scc7
+        t = self.tracker
 
-        # Ground truth sanity checks
-        self.assertEqual(gt.n_cols, 400)
-        self.assertEqual(gt.n_rows, 384)
-        self.assertEqual(gt.total_pixels, 153600)
-        self.assertEqual(gt.n_charges, 51)
-        self.assertEqual(gt.min_vec_len, 1)
-        self.assertEqual(gt.max_vec_len, 51)
-        self.assertTrue(gt.is_plateau_compressed)
-        self.assertEqual(gt.total_dead_pixels, 15)
+        res = run_verify_cli(SCC7_ROOT, mode="zoh", include_zero=False, charge_indices=[16])
+        info = res["info"]
 
-        # Python ITKDataset geometry & dead pixels
-        self.assertEqual(ds.n_cols, 400)
-        self.assertEqual(ds.n_rows, 384)
-        self.assertEqual(ds.n_charges, 51)
-        self.assertTrue(ds.is_plateau_compressed)
-        self.assertEqual(ds.total_dead_pixels, 15)
-        self.assertEqual(ds.tot_zoh.shape, (51, 400, 384))
-        self.assertEqual(ds.tot_raw.shape, (51, 400, 384))
-        self.assertTrue(np.array_equal(ds.charges, gt.charges))
+        t.check_exact(gt.n_cols, 400, "gt_scc7.n_cols")
+        t.check_exact(gt.n_rows, 384, "gt_scc7.n_rows")
+        t.check_exact(gt.total_pixels, 153600, "gt_scc7.total_pixels")
+        t.check_exact(gt.n_charges, 51, "gt_scc7.n_charges")
+        t.check_exact(gt.min_vec_len, 1, "gt_scc7.min_vec_len")
+        t.check_exact(gt.max_vec_len, 51, "gt_scc7.max_vec_len")
+        t.check_exact(gt.is_plateau_compressed, True, "gt_scc7.is_plateau_compressed")
+        t.check_exact(gt.total_dead_pixels, 15, "gt_scc7.total_dead_pixels")
 
-        info = ds.info()
-        info_dead = sorted(
-            (int(d["pixID"]), int(d["col"]), int(d["row"])) for d in info["dead_pixels_sample"]
-        )
-        self.assertEqual(info_dead, gt.dead_pixels, "ITKDataset.info() dead pixels mismatch!")
+        t.check_exact(info["n_cols"], 400, "cli_scc7.n_cols")
+        t.check_exact(info["n_rows"], 384, "cli_scc7.n_rows")
+        t.check_exact(info["total_pixels"], 153600, "cli_scc7.total_pixels")
+        t.check_exact(info["n_charges"], 51, "cli_scc7.n_charges")
+        t.check_exact(info["is_plateau_compressed"], True, "cli_scc7.is_plateau_compressed")
+        t.check_exact(info["total_dead_pixels"], 15, "cli_scc7.total_dead_pixels")
 
-        # Check every single dead pixel coordinate formula pixID = col * 384 + row
-        for pid, col, row in info_dead:
-            self.assertEqual(col, pid // 384)
-            self.assertEqual(row, pid % 384)
-            self.assertEqual(pid, col * 384 + row)
-            self.assertEqual(int(ds.dead_mask[col, row]), 1)
+        t.check_exact(len(info["charges"]), gt.n_charges, "cli_scc7.charges.len")
+        for k, (ac, ec) in enumerate(zip(info["charges"], gt.charges.tolist())):
+            t.check_float(ac, ec, f"cli_scc7.charges[{k}]")
 
-        # Live HTTP API: /api/discover, /api/load, /api/info, /api/dead_pixels
-        st_disc, _, disc = http_get_json(self.base_url, "/api/discover")
-        self.assertEqual(st_disc, 200)
-        self.assertGreaterEqual(len(disc["files"]), 2)
+        cli_dead = [tuple(int(x) for x in item) for item in info["dead_pixels"]]
+        t.check_exact(len(cli_dead), 15, "cli_scc7.dead_pixels.len")
+        t.check_exact(cli_dead, gt.dead_pixels, "cli_scc7.dead_pixels.exact_coords")
+        for pid, col, row in cli_dead:
+            t.check_exact(pid // 384, col, f"cli_scc7.dead[{pid}].col")
+            t.check_exact(pid % 384, row, f"cli_scc7.dead[{pid}].row")
+            t.check_exact(col * 384 + row, pid, f"cli_scc7.dead[{pid}].roundtrip")
+        t.check_exact((2059, 5, 139) in cli_dead, True, "cli_scc7.dead_contains_5_139")
 
-        loaded_info = self._load_over_http(SCC7_ROOT)
-        self.assertEqual(loaded_info["n_cols"], 400)
-        self.assertEqual(loaded_info["n_rows"], 384)
-        self.assertEqual(loaded_info["n_charges"], 51)
-        self.assertEqual(loaded_info["total_dead_pixels"], 15)
-        self.assertTrue(loaded_info["is_plateau_compressed"])
-
-        st_info, _, api_info = http_get_json(self.base_url, "/api/info")
-        self.assertEqual(st_info, 200)
-        self.assertEqual(api_info["total_dead_pixels"], 15)
-
-        st_dp, _, api_dp = http_get_json(self.base_url, "/api/dead_pixels")
-        self.assertEqual(st_dp, 200)
-        self.assertEqual(api_dp["count"], 15)
-        http_dead = sorted(
-            (int(d["pix_id"]), int(d["col"]), int(d["row"])) for d in api_dp["dead_pixels"]
-        )
-        self.assertEqual(http_dead, gt.dead_pixels, "HTTP /api/dead_pixels mismatch!")
-
-    # -----------------------------------------------------------------------
-    # TEST 2: Scc7 Physics Benchmarks @ 6,000 e- (Battaglia & 7th/8th Analysis)
-    # -----------------------------------------------------------------------
-
-    def test_02_scc7_physics_benchmarks_6000e(self) -> None:
+    # ------------------------------------------------------------------
+    # 2. Scc7 Literature Benchmarks @ 6,000 e- (idx=16)
+    # ------------------------------------------------------------------
+    def test_02_scc7_literature_benchmarks_6000e(self) -> None:
         gt = self.gt_scc7
-        ds = self.ds_scc7
-        self._load_over_http(SCC7_ROOT)
+        t = self.tracker
+        idx_6000 = gt.charge_index(6000.0)
+        t.check_exact(idx_6000, 16, "scc7.idx_6000")
 
-        q6000 = gt.charge_index(6000.0)
-        self.assertEqual(q6000, 16)
-        self.assertAlmostEqual(float(gt.charges[q6000]), 6000.0, places=6)
+        bench_regions = SCC7_REGIONS[:3]  # WholeChip, Cols0_249, Cols250_399
 
-        regions = [
-            {"id": "whole", "name": "Whole Chip", "col_min": 0, "col_max": 399, "row_min": 0, "row_max": 383},
-            {"id": "secA", "name": "Cols 0-249", "col_min": 0, "col_max": 249, "row_min": 0, "row_max": 383},
-            {"id": "secB", "name": "Cols 250-399", "col_min": 250, "col_max": 399, "row_min": 0, "row_max": 383},
-        ]
-
-        # ---- Raw mode @ 6,000 e- ----
-        gt_raw = gt.compare_regions(regions, [q6000], mode="raw", include_zero=False)
-        w_raw = gt_raw["regions"][0]["at_charges"][0]
-        a_raw = gt_raw["regions"][1]["at_charges"][0]
-        b_raw = gt_raw["regions"][2]["at_charges"][0]
-
-        # Independent GT vs Battaglia & Calib_mean_ToT_Columns_*.txt
-        self.assertEqual(w_raw["active_count"], 135357)
-        self.assertEqual(w_raw["missing_count"], 153600 - 135357)
-        self.assertAlmostEqual(w_raw["mean"], 6.69472, delta=1e-4)
-        self.assertAlmostEqual(a_raw["mean"], 6.4835297057753705, delta=1e-4)
-        self.assertAlmostEqual(b_raw["mean"], 7.02572257342584, delta=1e-4)
-
-        # Verify across C++ CLI, Python C++, Python NumPy, HTTP /api/compare_regions & /api/chip_summary
-        cpp_raw = run_cpp_fast_stats(ds.cache_path, regions, [q6000], mode="raw", include_zero=False)
-        py_cpp_raw = ds.compare_regions(regions, [q6000], mode="raw", include_zero=False, _force_numpy=False)
-        py_np_raw = ds.compare_regions(regions, [q6000], mode="raw", include_zero=False, _force_numpy=True)
-        _, _, http_raw = http_post_json(
-            self.base_url,
-            "/api/compare_regions",
-            {"regions": regions, "charge_indices": [q6000], "mode": "raw", "include_zero": False},
+        # Raw mode @ 6,000 e-
+        raw_res = run_verify_cli(
+            SCC7_ROOT,
+            mode="raw",
+            include_zero=False,
+            charge_indices=[idx_6000],
+            regions=bench_regions,
         )
-        _, _, http_sum_raw = http_get_json(
-            self.base_url, f"/api/chip_summary?charge_idx={q6000}&mode=raw&include_zero=0"
+        raw_chip = raw_res["chip_summaries"][0]
+        raw_regs = {r["name"]: r["at_charges"][0] for r in raw_res["compare_regions"]["regions"]}
+
+        t.check_exact(raw_chip["active_count"], 135357, "scc7_raw_6000.active_count")
+        t.check_float(raw_chip["mean"], 6.69472, "scc7_raw_6000.battaglia_mean", abs_tol=1e-4, track_max=False)
+        t.check_float(raw_regs["WholeChip"]["mean"], 6.69472, "scc7_raw_6000.whole_mean", abs_tol=1e-4, track_max=False)
+        t.check_float(raw_regs["Cols0_249"]["mean"], 6.483530, "scc7_raw_6000.cols0_249_mean", abs_tol=1e-5, track_max=False)
+        t.check_float(raw_regs["Cols250_399"]["mean"], 7.025723, "scc7_raw_6000.cols250_399_mean", abs_tol=1e-5, track_max=False)
+
+        # Exact against independent GT
+        compare_detailed_stats(
+            t, raw_chip, gt.detailed_stats(0, 399, 0, 383, idx_6000, "raw", False), "scc7_raw_6000.chip"
+        )
+        compare_detailed_stats(
+            t, raw_regs["Cols0_249"], gt.detailed_stats(0, 249, 0, 383, idx_6000, "raw", False), "scc7_raw_6000.c0_249"
+        )
+        compare_detailed_stats(
+            t, raw_regs["Cols250_399"], gt.detailed_stats(250, 399, 0, 383, idx_6000, "raw", False), "scc7_raw_6000.c250_399"
         )
 
-        self.assertEqual(py_cpp_raw["computed_by"], "cpp_o3")
-        self.assertEqual(py_np_raw["computed_by"], "numpy")
-        self.assertEqual(http_raw["computed_by"], "cpp_o3")
-
-        for label, res in [
-            ("scc7_6k_raw_cpp", cpp_raw),
-            ("scc7_6k_raw_py_cpp", py_cpp_raw),
-            ("scc7_6k_raw_py_np", py_np_raw),
-            ("scc7_6k_raw_http", http_raw),
-        ]:
-            for ri in range(3):
-                self._assert_region_equal(res["regions"][ri], gt_raw["regions"][ri], f"{label}.reg[{ri}]")
-            if "pairwise" in res:
-                self._assert_pairwise_equal(res["pairwise"], gt_raw["pairwise"], label)
-
-        self.assertEqual(http_sum_raw["active_count"], 135357)
-        self.assertAlmostEqual(http_sum_raw["mean"], 6.69472, delta=1e-4)
-        self.tracker.record(http_sum_raw["mean"], w_raw["mean"], "scc7_6k_raw_chip_summary.mean")
-
-        # ---- ZOH mode @ 6,000 e- ----
-        gt_zoh = gt.compare_regions(regions, [q6000], mode="zoh", include_zero=False)
-        w_zoh = gt_zoh["regions"][0]["at_charges"][0]
-        self.assertEqual(w_zoh["active_count"], 153585)
-        self.assertEqual(w_zoh["zero_count"], 15)
-        self.assertEqual(w_zoh["missing_count"], 0)
-        self.assertAlmostEqual(w_zoh["hit_eff_pct"], 100.0 * 153585 / 153600, places=5)
-        self.assertAlmostEqual(w_zoh["hit_eff_pct"], 99.9902, delta=1e-4)
-        self.assertAlmostEqual(w_zoh["mean"], 6.5757, delta=1e-4)
-
-        cpp_zoh = run_cpp_fast_stats(ds.cache_path, regions, [q6000], mode="zoh", include_zero=False)
-        py_cpp_zoh = ds.compare_regions(regions, [q6000], mode="zoh", include_zero=False, _force_numpy=False)
-        py_np_zoh = ds.compare_regions(regions, [q6000], mode="zoh", include_zero=False, _force_numpy=True)
-        _, _, http_zoh = http_post_json(
-            self.base_url,
-            "/api/compare_regions",
-            {"regions": regions, "charge_indices": [q6000], "mode": "zoh", "include_zero": False},
+        # ZOH mode @ 6,000 e-
+        zoh_res = run_verify_cli(
+            SCC7_ROOT,
+            mode="zoh",
+            include_zero=False,
+            charge_indices=[idx_6000],
+            regions=bench_regions,
         )
-        _, _, http_sum_zoh = http_get_json(
-            self.base_url, f"/api/chip_summary?charge_idx={q6000}&mode=zoh&include_zero=0"
+        zoh_chip = zoh_res["chip_summaries"][0]
+        t.check_exact(zoh_chip["active_count"], 153585, "scc7_zoh_6000.active_count")
+        t.check_exact(zoh_chip["zero_count"], 15, "scc7_zoh_6000.zero_count")
+        t.check_exact(zoh_chip["missing_count"], 0, "scc7_zoh_6000.missing_count")
+        t.check_float(zoh_chip["hit_eff_pct"], 99.990234375, "scc7_zoh_6000.hit_eff_pct", abs_tol=1e-4, track_max=False)
+        t.check_float(zoh_chip["mean"], 6.575733, "scc7_zoh_6000.mean_7th8th", abs_tol=1e-5, track_max=False)
+        compare_detailed_stats(
+            t, zoh_chip, gt.detailed_stats(0, 399, 0, 383, idx_6000, "zoh", False), "scc7_zoh_6000.chip"
         )
 
-        for label, res in [
-            ("scc7_6k_zoh_cpp", cpp_zoh),
-            ("scc7_6k_zoh_py_cpp", py_cpp_zoh),
-            ("scc7_6k_zoh_py_np", py_np_zoh),
-            ("scc7_6k_zoh_http", http_zoh),
-        ]:
-            for ri in range(3):
-                self._assert_region_equal(res["regions"][ri], gt_zoh["regions"][ri], f"{label}.reg[{ri}]")
-            if "pairwise" in res:
-                self._assert_pairwise_equal(res["pairwise"], gt_zoh["pairwise"], label)
-
-        self.assertEqual(http_sum_zoh["active_count"], 153585)
-        self.assertEqual(http_sum_zoh["n_dead_all_pulses"], 15)
-        self.tracker.record(http_sum_zoh["mean"], w_zoh["mean"], "scc7_6k_zoh_chip_summary.mean")
-
-    # -----------------------------------------------------------------------
-    # TEST 3: Scc7 Arbitrary 6-Region Comparisons across 4 Charges, ZOH/Raw, IncZero
-    # -----------------------------------------------------------------------
-
-    def test_03_scc7_multiregion_cpp_numpy_http(self) -> None:
+    # ------------------------------------------------------------------
+    # 3. Scc7: 7 Diverse Regions x 4 (mode, include_zero) x 4 Charges + 51-step full_curve
+    # ------------------------------------------------------------------
+    def test_03_scc7_7_regions_all_modes_and_full_curve(self) -> None:
         gt = self.gt_scc7
-        ds = self.ds_scc7
-        self._load_over_http(SCC7_ROOT)
-
-        dead_pid, dead_c, dead_r = gt.dead_pixels[0]
-        self.assertEqual(dead_pid, 2059)
-
-        regions = [
-            {"id": "whole", "name": "Whole Chip", "col_min": 0, "col_max": 399, "row_min": 0, "row_max": 383},
-            {"id": "secA", "name": "Cols 0-249", "col_min": 0, "col_max": 249, "row_min": 0, "row_max": 383},
-            {"id": "secB", "name": "Cols 250-399", "col_min": 250, "col_max": 399, "row_min": 0, "row_max": 383},
-            # 51 cols x 71 rows = 3,621 pixels (contains dead pixel (130,63) -> 3,620 active EVEN, 3,621 all ODD!)
-            {"id": "box", "name": "Custom Box 100..150 x 50..120", "col_min": 100, "col_max": 150, "row_min": 50, "row_max": 120},
-            # 2-pixel region with strictly distinct values to verify even-N midpoint median averaging
-            {"id": "two_pix", "name": "2-Pixel Distinct (0..1, 0)", "col_min": 0, "col_max": 1, "row_min": 0, "row_max": 0},
-            # 1-pixel active region (0, 0)
-            {"id": "pix_active", "name": "1-Pixel Active (0,0)", "col_min": 0, "col_max": 0, "row_min": 0, "row_max": 0},
-            # 1-pixel permanently dead region (pixID=2059)
-            {"id": "pix_dead", "name": f"1-Pixel Dead ({dead_c},{dead_r})", "col_min": dead_c, "col_max": dead_c, "row_min": dead_r, "row_max": dead_r},
-        ]
-
-        q_indices = [
-            gt.charge_index(1500.0),
-            gt.charge_index(6000.0),
-            gt.charge_index(18000.0),
-            gt.charge_index(33000.0),
-        ]
-
-        # Confirm we exercise BOTH odd and even N in median calculations (incl. distinct 2-element midpoint)
-        whole_n_zoh_6k = gt.step_stats(0, 399, 0, 383, q_indices[1], "zoh", False)["active_count"]
-        box_n_zoh_6k = gt.step_stats(100, 150, 50, 120, q_indices[1], "zoh", False)["active_count"]
-        self.assertEqual(whole_n_zoh_6k % 2, 1, "Expected odd active count in whole chip (153,585) for odd-median test")
-        self.assertEqual(box_n_zoh_6k, 3620, "Custom box 100..150 x 50..120 contains 1 dead pixel (130,63) -> 3620 active (even)")
-        two_vals = sorted([float(gt.tot_zoh_f64[q_indices[1], 0, 0]), float(gt.tot_zoh_f64[q_indices[1], 1, 0])])
-        self.assertNotEqual(two_vals[0], two_vals[1], "Expected distinct values in 2-pixel region for midpoint median test")
+        t = self.tracker
+        charge_indices = [gt.charge_index(q) for q in (1500.0, 6000.0, 18000.0, 33000.0)]
 
         for mode in ("zoh", "raw"):
             for include_zero in (False, True):
-                tag = f"scc7_{mode}_inc0={int(include_zero)}"
-                gt_res = gt.compare_regions(regions, q_indices, mode=mode, include_zero=include_zero)
-
-                cpp_res = run_cpp_fast_stats(ds.cache_path, regions, q_indices, mode=mode, include_zero=include_zero)
-                py_cpp = ds.compare_regions(regions, q_indices, mode=mode, include_zero=include_zero, _force_numpy=False)
-                py_np = ds.compare_regions(regions, q_indices, mode=mode, include_zero=include_zero, _force_numpy=True)
-                _, _, http_res = http_post_json(
-                    self.base_url,
-                    "/api/compare_regions",
-                    {
-                        "regions": regions,
-                        "charge_indices": q_indices,
-                        "mode": mode,
-                        "include_zero": include_zero,
-                    },
+                tag = f"scc7.{mode}.iz{int(include_zero)}"
+                res = run_verify_cli(
+                    SCC7_ROOT,
+                    mode=mode,
+                    include_zero=include_zero,
+                    charge_indices=charge_indices,
+                    regions=SCC7_REGIONS,
                 )
 
-                self.assertEqual(py_cpp["computed_by"], "cpp_o3")
-                self.assertEqual(py_np["computed_by"], "numpy")
-                self.assertEqual(http_res["computed_by"], "cpp_o3")
+                # Verify chip_summaries
+                t.check_exact(len(res["chip_summaries"]), len(charge_indices), f"{tag}.chip_summaries.len")
+                for qi, k in enumerate(charge_indices):
+                    gt_chip = gt.detailed_stats(0, 399, 0, 383, k, mode, include_zero)
+                    compare_detailed_stats(t, res["chip_summaries"][qi], gt_chip, f"{tag}.chip[{k}]")
 
-                for src_name, res in [
-                    (f"{tag}.cpp_exe", cpp_res),
-                    (f"{tag}.py_cpp", py_cpp),
-                    (f"{tag}.py_np", py_np),
-                    (f"{tag}.http", http_res),
-                ]:
-                    self.assertEqual(len(res["regions"]), len(regions))
-                    for ri in range(len(regions)):
-                        self._assert_region_equal(res["regions"][ri], gt_res["regions"][ri], f"{src_name}.reg[{ri}]")
-                    if "pairwise" in res:
-                        self._assert_pairwise_equal(res["pairwise"], gt_res["pairwise"], src_name)
+                # Verify all 7 regions (full 51-step curve + detailed at_charges + pairwise)
+                gt_cmp = gt.compare_regions(SCC7_REGIONS, charge_indices, mode, include_zero)
+                cli_cmp = res["compare_regions"]
+                t.check_exact(len(cli_cmp["regions"]), len(SCC7_REGIONS), f"{tag}.regions.len")
 
-    # -----------------------------------------------------------------------
-    # TEST 4: Scc7 inspect_pixels (Boundaries, Plateau-Deduplicated, Dead, Delta & Z-score)
-    # -----------------------------------------------------------------------
+                for ri, (ar, er) in enumerate(zip(cli_cmp["regions"], gt_cmp["regions"])):
+                    rtag = f"{tag}.reg[{er['name']}]"
+                    t.check_exact(ar["name"], er["name"], f"{rtag}.name")
+                    t.check_exact(ar["col_min"], er["col_min"], f"{rtag}.col_min")
+                    t.check_exact(ar["col_max"], er["col_max"], f"{rtag}.col_max")
+                    t.check_exact(ar["row_min"], er["row_min"], f"{rtag}.row_min")
+                    t.check_exact(ar["row_max"], er["row_max"], f"{rtag}.row_max")
+                    t.check_exact(ar["n_pixels"], er["n_pixels"], f"{rtag}.n_pixels")
+                    t.check_exact(ar["n_dead_all_pulses"], er["n_dead_all_pulses"], f"{rtag}.n_dead")
 
-    def test_04_scc7_inspect_pixels(self) -> None:
+                    t.check_exact(len(ar["full_curve"]), gt.n_charges, f"{rtag}.full_curve.len")
+                    for k in range(gt.n_charges):
+                        compare_step_stats(t, ar["full_curve"][k], er["full_curve"][k], f"{rtag}.fc[{k}]")
+
+                    t.check_exact(len(ar["at_charges"]), len(charge_indices), f"{rtag}.at_charges.len")
+                    for qi, k in enumerate(charge_indices):
+                        compare_detailed_stats(t, ar["at_charges"][qi], er["at_charges"][qi], f"{rtag}.q[{k}]")
+
+                compare_pairwise(t, cli_cmp["pairwise"], gt_cmp["pairwise"], f"{tag}.pairwise")
+
+    # ------------------------------------------------------------------
+    # 4. Scc7 Specific Pixel Inspection (Boundary, Plateau-Deduplicated, Dead)
+    # ------------------------------------------------------------------
+    def test_04_scc7_specific_pixel_inspection(self) -> None:
         gt = self.gt_scc7
-        ds = self.ds_scc7
-        self._load_over_http(SCC7_ROOT)
+        t = self.tracker
 
-        q_1000 = gt.charge_index(1000.0)
-        q_6000 = gt.charge_index(6000.0)
-        q_32000 = gt.charge_index(32000.0)
-        q_33000 = gt.charge_index(33000.0)
-        q_indices = [q_1000, q_6000, q_32000, q_33000]
-
-        # Confirm pixID=0 is plateau-deduplicated at 32000 e- in raw GT!
-        self.assertTrue(np.isnan(gt.tot_raw_f64[q_32000, 0, 0]), "GT check: pixID=0 must be NaN at 32000e- in Raw")
-        self.assertAlmostEqual(float(gt.tot_zoh_f64[q_32000, 0, 0]), 11.0, places=6)
-
-        # Confirm pixID=2059 (col=5, row=139) is permanently dead in GT!
-        self.assertEqual(int(gt.dead_mask[5, 139]), 1)
-
-        pixels_req = [
-            {"col": 0, "row": 0},       # pixID=0 (boundary + plateau-dedup at 32000e-)
-            {"col": 249, "row": 383},   # pixID=95999 (SecA upper boundary)
-            {"col": 250, "row": 0},     # pixID=96000 (SecB lower boundary)
-            {"col": 399, "row": 383},   # pixID=153599 (chip upper corner)
-            {"pixID": 2059},            # col=5, row=139 (permanently dead, queried by pixID!)
-        ]
-        expected_coords = [
-            (0, 0, 0),
-            (95999, 249, 383),
-            (96000, 250, 0),
-            (153599, 399, 383),
-            (2059, 5, 139),
-        ]
-
-        regions = [
-            {"id": "secA", "name": "Cols 0-249", "col_min": 0, "col_max": 249, "row_min": 0, "row_max": 383},
-            {"id": "secB", "name": "Cols 250-399", "col_min": 250, "col_max": 399, "row_min": 0, "row_max": 383},
-            {"id": "single0", "name": "Single (0,0)", "col_min": 0, "col_max": 0, "row_min": 0, "row_max": 0},
-            {"id": "singleDead", "name": "Single Dead", "col_min": 5, "col_max": 5, "row_min": 139, "row_max": 139},
-        ]
+        test_pixels = [(0, 0), (249, 383), (250, 0), (399, 383), (5, 139)]
+        charge_indices = [gt.charge_index(q) for q in (1500.0, 6000.0, 18000.0, 32000.0, 33000.0)]
+        k32000 = gt.charge_index(32000.0)
+        qi32000 = charge_indices.index(k32000)
 
         for mode in ("zoh", "raw"):
-            # Ground truth chip & region stats
-            whole_gt = gt.region_stats(
-                {"col_min": 0, "col_max": 399, "row_min": 0, "row_max": 383},
-                q_indices,
-                mode=mode,
-                include_zero=False,
-            )
-            regs_gt = [
-                gt.region_stats(r, q_indices, mode=mode, include_zero=False) for r in regions
-            ]
+            for include_zero in (False, True):
+                tag = f"scc7_pix.{mode}.iz{int(include_zero)}"
+                res = run_verify_cli(
+                    SCC7_ROOT,
+                    mode=mode,
+                    include_zero=include_zero,
+                    charge_indices=charge_indices,
+                    regions=SCC7_REGIONS,
+                    pixels=test_pixels,
+                )
+                gt_pix = gt.inspect_pixels(test_pixels, charge_indices, SCC7_REGIONS, mode, include_zero)
+                compare_pixel_reports(t, res["inspect_pixels"], gt_pix, tag)
 
-            py_res = ds.inspect_pixels(
-                pixels=pixels_req, charge_indices=q_indices, regions=regions, mode=mode, include_zero=False
-            )
-            st, _, http_res = http_post_json(
-                self.base_url,
-                "/api/inspect_pixels",
-                {
-                    "pixels": pixels_req,
-                    "charge_indices": q_indices,
-                    "regions": regions,
-                    "mode": mode,
-                    "include_zero": False,
-                },
-            )
-            self.assertEqual(st, 200)
+                # Explicit plateau-deduplicated assertion on pixID=0 (0,0) @ 32,000 e-
+                p0 = res["inspect_pixels"][0]
+                t.check_exact(p0["pix_id"], 0, f"{tag}.p0.pix_id")
+                t.check_exact(p0["curve_raw"][k32000], None, f"{tag}.p0.raw_32000_is_null")
+                t.check_float(p0["curve_zoh"][k32000], 11.0, f"{tag}.p0.zoh_32000_is_11")
+                p0_at_32k = p0["at_charges"][qi32000]
+                if mode == "raw":
+                    t.check_exact(p0_at_32k["has_tot"], False, f"{tag}.p0.raw_32k.has_tot")
+                    t.check_exact(p0_at_32k["tot"], None, f"{tag}.p0.raw_32k.tot")
+                    t.check_exact(p0_at_32k["vs_chip"]["has_delta"], False, f"{tag}.p0.raw_32k.no_delta")
+                    t.check_exact(p0_at_32k["vs_chip"]["has_zscore"], False, f"{tag}.p0.raw_32k.no_z")
+                else:
+                    t.check_exact(p0_at_32k["has_tot"], True, f"{tag}.p0.zoh_32k.has_tot")
+                    t.check_float(p0_at_32k["tot"], 11.0, f"{tag}.p0.zoh_32k.tot")
 
-            for src_name, res in [(f"inspect_{mode}_py", py_res), (f"inspect_{mode}_http", http_res)]:
-                self.assertEqual(len(res["pixels"]), len(expected_coords))
-                for p_idx, (pid, col, row) in enumerate(expected_coords):
-                    px = res["pixels"][p_idx]
-                    pctx = f"{src_name}.pix[{pid}]({col},{row})"
-                    self.assertEqual(px["pixID"], pid, pctx)
-                    self.assertEqual(px["col"], col, pctx)
-                    self.assertEqual(px["row"], row, pctx)
+                # Explicit permanently dead pixel assertion on (5,139) -> pixID=2059
+                p_dead = res["inspect_pixels"][4]
+                t.check_exact(p_dead["pix_id"], 2059, f"{tag}.pdead.pix_id")
+                t.check_exact(p_dead["is_dead_all_pulses"], True, f"{tag}.pdead.is_dead")
+                t.check_exact(p_dead["has_least_charge"], False, f"{tag}.pdead.has_least")
+                t.check_exact(p_dead["least_charge"], None, f"{tag}.pdead.least_null")
+                t.check_exact(all(v == 0.0 for v in p_dead["curve_zoh"]), True, f"{tag}.pdead.zoh_all_zero")
 
-                    exp_dead = bool(gt.dead_mask[col, row] != 0)
-                    self.assertEqual(px["is_dead_all_pulses"], exp_dead, pctx)
-
-                    exp_lc = None if np.isnan(gt.least_charge_f32[col, row]) else float(gt.least_charge_f32[col, row])
-                    self.tracker.record(px["least_charge"], exp_lc, f"{pctx}.least_charge")
-
-                    # Check full 51-step ZOH and Raw curves
-                    self.assertEqual(len(px["full_curve_zoh"]), 51)
-                    self.assertEqual(len(px["full_curve_raw"]), 51)
-                    for k in range(51):
-                        ez = float(gt.tot_zoh_f64[k, col, row])
-                        er = None if np.isnan(gt.tot_raw_f64[k, col, row]) else float(gt.tot_raw_f64[k, col, row])
-                        self.tracker.record(px["full_curve_zoh"][k], ez, f"{pctx}.curve_zoh[{k}]")
-                        self.tracker.record(px["full_curve_raw"][k], er, f"{pctx}.curve_raw[{k}]")
-
-                    # Explicit check on plateau-deduplicated pixID=0 @ 32000 e-
-                    if pid == 0:
-                        st32 = px["at_charges"][2]
-                        self.assertEqual(st32["charge_idx"], q_32000)
-                        self.assertIsNone(st32["tot_raw"], f"{pctx}: 32000e- raw must be None")
-                        self.assertAlmostEqual(st32["tot_zoh"], 11.0, places=6)
-                        if mode == "raw":
-                            self.assertIsNone(st32["tot"])
-                            self.assertIsNone(st32["chip_delta"])
-                            self.assertIsNone(st32["chip_zscore"])
-                        else:
-                            self.assertAlmostEqual(st32["tot"], 11.0, places=6)
-
-                    # Explicit check on permanently dead pixID=2059
-                    if pid == 2059:
-                        self.assertTrue(px["is_dead_all_pulses"])
-                        self.assertIsNone(px["least_charge"])
-                        self.assertEqual(px["at_charges"][0]["tot_raw"], 0.0)
-                        self.assertIsNone(px["at_charges"][1]["tot_raw"])
-                        self.assertEqual(px["at_charges"][1]["tot_zoh"], 0.0)
-
-                    # Check chip & region delta and z-score for every requested charge
-                    for q_pos, k in enumerate(q_indices):
-                        ac = px["at_charges"][q_pos]
-                        qctx = f"{pctx}.q[{k}]"
-                        ez = float(gt.tot_zoh_f64[k, col, row])
-                        er = None if np.isnan(gt.tot_raw_f64[k, col, row]) else float(gt.tot_raw_f64[k, col, row])
-                        etot = ez if mode == "zoh" else er
-                        self.tracker.record(ac["tot"], etot, f"{qctx}.tot")
-                        self.tracker.record(ac["tot_zoh"], ez, f"{qctx}.tot_zoh")
-                        self.tracker.record(ac["tot_raw"], er, f"{qctx}.tot_raw")
-
-                        cm = whole_gt["at_charges"][q_pos]["mean"]
-                        cs = whole_gt["at_charges"][q_pos]["std"]
-                        ec_delta = (etot - cm) if (etot is not None and cm is not None) else None
-                        ec_z = (ec_delta / cs) if (ec_delta is not None and cs is not None and cs > 0.0) else None
-                        self.tracker.record(ac["chip_mean"], cm, f"{qctx}.chip_mean")
-                        self.tracker.record(ac["chip_std"], cs, f"{qctx}.chip_std")
-                        self.tracker.record(ac["chip_delta"], ec_delta, f"{qctx}.chip_delta")
-                        self.tracker.record(ac["chip_zscore"], ec_z, f"{qctx}.chip_zscore")
-
-                        self.assertEqual(len(ac["regions"]), len(regions))
-                        for r_i, (r_spec, r_gt) in enumerate(zip(regions, regs_gt)):
-                            rc = ac["regions"][r_i]
-                            rctx = f"{qctx}.reg[{r_spec['id']}]"
-                            exp_in = (
-                                r_spec["col_min"] <= col <= r_spec["col_max"]
-                                and r_spec["row_min"] <= row <= r_spec["row_max"]
-                            )
-                            self.assertEqual(rc["in_region"], exp_in, rctx)
-                            rm = r_gt["at_charges"][q_pos]["mean"]
-                            rs = r_gt["at_charges"][q_pos]["std"]
-                            er_delta = (etot - rm) if (etot is not None and rm is not None) else None
-                            er_z = (er_delta / rs) if (er_delta is not None and rs is not None and rs > 0.0) else None
-                            self.tracker.record(rc["region_mean"], rm, f"{rctx}.region_mean")
-                            self.tracker.record(rc["region_std"], rs, f"{rctx}.region_std")
-                            self.tracker.record(rc["delta"], er_delta, f"{rctx}.delta")
-                            self.tracker.record(rc["zscore"], er_z, f"{rctx}.zscore")
-
-    # -----------------------------------------------------------------------
-    # TEST 5: Scc46 Geometry, 3,615 Dead Pixels, 6k e- Benchmarks & ZOH == Raw
-    # -----------------------------------------------------------------------
-
-    def test_05_scc46_geometry_dead_and_benchmarks(self) -> None:
+    # ------------------------------------------------------------------
+    # 5. Scc46 Geometry, 3,615 Dead Pixels, Fixed-Length ZOH==Raw, 6000 e- Benchmarks
+    # ------------------------------------------------------------------
+    def test_05_scc46_geometry_dead_pixels_and_6000e_benchmarks(self) -> None:
         gt = self.gt_scc46
-        ds = self.ds_scc46
+        t = self.tracker
+        idx_6000 = gt.charge_index(6000.0)
 
-        # Ground truth checks
-        self.assertEqual(gt.n_cols, 400)
-        self.assertEqual(gt.n_rows, 384)
-        self.assertEqual(gt.n_charges, 51)
-        self.assertEqual(gt.min_vec_len, 51)
-        self.assertEqual(gt.max_vec_len, 51)
-        self.assertFalse(gt.is_plateau_compressed)
-        self.assertEqual(gt.total_dead_pixels, 3615)
+        res_active = run_verify_cli(SCC46_ROOT, mode="zoh", include_zero=False, charge_indices=[idx_6000])
+        res_all = run_verify_cli(SCC46_ROOT, mode="zoh", include_zero=True, charge_indices=[idx_6000])
+        res_raw_active = run_verify_cli(SCC46_ROOT, mode="raw", include_zero=False, charge_indices=[idx_6000])
+        res_raw_all = run_verify_cli(SCC46_ROOT, mode="raw", include_zero=True, charge_indices=[idx_6000])
 
-        # Verify ZOH == Raw everywhere on Scc46 (zero NaN / zero missing anywhere)
-        self.assertFalse(np.isnan(gt.tot_raw_f64).any(), "Scc46 raw GT must have zero NaNs")
-        self.assertTrue(np.array_equal(gt.tot_zoh_f32, gt.tot_raw_f32), "Scc46 GT ZOH != Raw")
-        self.assertFalse(np.isnan(ds.tot_raw).any(), "Scc46 ITKDataset tot_raw must have zero NaNs")
-        self.assertTrue(np.array_equal(ds.tot_zoh, ds.tot_raw), "Scc46 ITKDataset tot_zoh != tot_raw")
+        info = res_active["info"]
+        t.check_exact(gt.n_cols, 400, "gt_scc46.n_cols")
+        t.check_exact(gt.n_rows, 384, "gt_scc46.n_rows")
+        t.check_exact(gt.n_charges, 51, "gt_scc46.n_charges")
+        t.check_exact(gt.min_vec_len, 51, "gt_scc46.min_vec_len")
+        t.check_exact(gt.max_vec_len, 51, "gt_scc46.max_vec_len")
+        t.check_exact(gt.is_plateau_compressed, False, "gt_scc46.is_plateau_compressed")
+        t.check_exact(gt.total_dead_pixels, 3615, "gt_scc46.total_dead_pixels")
 
-        # Verify Python ITKDataset dead pixels (all 3,615 exact!)
-        self.assertEqual(ds.total_dead_pixels, 3615)
-        self.assertFalse(ds.is_plateau_compressed)
-        self.assertTrue(np.array_equal(ds.dead_mask, gt.dead_mask))
+        t.check_exact(info["n_cols"], 400, "cli_scc46.n_cols")
+        t.check_exact(info["n_rows"], 384, "cli_scc46.n_rows")
+        t.check_exact(info["total_pixels"], 153600, "cli_scc46.total_pixels")
+        t.check_exact(info["n_charges"], 51, "cli_scc46.n_charges")
+        t.check_exact(info["is_plateau_compressed"], False, "cli_scc46.is_plateau_compressed")
+        t.check_exact(info["total_dead_pixels"], 3615, "cli_scc46.total_dead_pixels")
 
-        # Load Scc46 over HTTP & verify all 3,615 dead pixels via /api/dead_pixels
-        info_http = self._load_over_http(SCC46_ROOT)
-        self.assertEqual(info_http["total_dead_pixels"], 3615)
-        self.assertFalse(info_http["is_plateau_compressed"])
+        cli_dead = [tuple(int(x) for x in item) for item in info["dead_pixels"]]
+        t.check_exact(len(cli_dead), 3615, "cli_scc46.dead_pixels.len")
+        t.check_exact(cli_dead, gt.dead_pixels, "cli_scc46.dead_pixels.exact_coords")
 
-        st_dp, _, api_dp = http_get_json(self.base_url, "/api/dead_pixels")
-        self.assertEqual(st_dp, 200)
-        self.assertEqual(api_dp["count"], 3615)
-        http_dead = sorted(
-            (int(d["pix_id"]), int(d["col"]), int(d["row"])) for d in api_dp["dead_pixels"]
+        # Exact 6,000 e- benchmarks
+        s_act = res_active["chip_summaries"][0]
+        s_all = res_all["chip_summaries"][0]
+        t.check_exact(s_act["active_count"], 147866, "scc46_6000.active_count")
+        t.check_exact(s_act["zero_count"], 5734, "scc46_6000.zero_count")
+        t.check_exact(s_act["missing_count"], 0, "scc46_6000.missing_count")
+        t.check_exact(s_act["active_count"] + s_act["zero_count"], 153600, "scc46_6000.total_sum")
+        t.check_float(s_act["mean"], 6.967844, "scc46_6000.active_mean", abs_tol=1e-5, track_max=False)
+        t.check_float(s_all["mean"], 6.707730, "scc46_6000.all_pixel_mean", abs_tol=1e-5, track_max=False)
+
+        compare_detailed_stats(
+            t, s_act, gt.detailed_stats(0, 399, 0, 383, idx_6000, "zoh", False), "scc46_6000.zoh_active"
         )
-        self.assertEqual(http_dead, gt.dead_pixels, "Scc46 HTTP /api/dead_pixels mismatch!")
-
-        # Benchmarks @ 6,000 e- (idx=16) matching Eighth Analysis/README.md
-        q6000 = gt.charge_index(6000.0)
-        self.assertEqual(q6000, 16)
-
-        gt_active = gt.step_stats(0, 399, 0, 383, q6000, mode="zoh", include_zero=False)
-        gt_all = gt.step_stats(0, 399, 0, 383, q6000, mode="zoh", include_zero=True)
-
-        self.assertEqual(gt_active["zero_count"], 5734)
-        self.assertEqual(gt_active["active_count"], 147866)
-        self.assertEqual(gt_active["missing_count"], 0)
-        self.assertEqual(gt_active["active_count"] + gt_active["zero_count"], 153600)
-        # Exact ground truth vs Eighth Analysis/README.md (6.97 BC active, 6.71 BC all-pixel)
-        self.assertAlmostEqual(gt_active["mean"], 6.967844262720565, delta=1e-4)
-        self.assertEqual(round(gt_active["mean"], 2), 6.97)
-        self.assertAlmostEqual(gt_all["mean"], 6.707729555673431, delta=1e-4)
-        self.assertEqual(round(gt_all["mean"], 2), 6.71)
-
-        # Verify ZOH and Raw give identical results across C++, NumPy, HTTP on both include_zero settings
-        whole_reg = [{"id": "whole", "name": "Whole Chip", "col_min": 0, "col_max": 399, "row_min": 0, "row_max": 383}]
-        for inc_z, gt_expected in [(False, gt_active), (True, gt_all)]:
-            res_zoh_cpp = run_cpp_fast_stats(ds.cache_path, whole_reg, [q6000], mode="zoh", include_zero=inc_z)
-            res_raw_cpp = run_cpp_fast_stats(ds.cache_path, whole_reg, [q6000], mode="raw", include_zero=inc_z)
-            _, _, sum_zoh = http_get_json(
-                self.base_url, f"/api/chip_summary?charge_idx={q6000}&mode=zoh&include_zero={int(inc_z)}"
-            )
-            _, _, sum_raw = http_get_json(
-                self.base_url, f"/api/chip_summary?charge_idx={q6000}&mode=raw&include_zero={int(inc_z)}"
-            )
-            self._assert_step_equal(res_zoh_cpp["regions"][0]["at_charges"][0], gt_expected, f"scc46_6k_zoh_cpp_inc0={int(inc_z)}")
-            self._assert_step_equal(res_raw_cpp["regions"][0]["at_charges"][0], gt_expected, f"scc46_6k_raw_cpp_inc0={int(inc_z)}")
-            self._assert_step_equal(sum_zoh, gt_expected, f"scc46_6k_zoh_http_inc0={int(inc_z)}")
-            self._assert_step_equal(sum_raw, gt_expected, f"scc46_6k_raw_http_inc0={int(inc_z)}")
-
-            # Verify zero missing_count across ALL 51 steps of full_curve
-            for step in res_raw_cpp["regions"][0]["full_curve"]:
-                self.assertEqual(step["missing_count"], 0)
-
-    # -----------------------------------------------------------------------
-    # TEST 6: Scc46 4 Anatomical Irradiation Row Zones
-    # -----------------------------------------------------------------------
-
-    def test_06_scc46_anatomical_row_zones(self) -> None:
-        gt = self.gt_scc46
-        ds = self.ds_scc46
-        self._load_over_http(SCC46_ROOT)
-
-        zones = [
-            {"id": "z1", "name": "Zone 1 (Rows 0-129)", "col_min": 0, "col_max": 399, "row_min": 0, "row_max": 129},
-            {"id": "z2", "name": "Zone 2 (Rows 130-179)", "col_min": 0, "col_max": 399, "row_min": 130, "row_max": 179},
-            {"id": "z3", "name": "Zone 3 (Rows 180-330)", "col_min": 0, "col_max": 399, "row_min": 180, "row_max": 330},
-            {"id": "z4", "name": "Zone 4 (Rows 331-383)", "col_min": 0, "col_max": 399, "row_min": 331, "row_max": 383},
-        ]
-        # Verify complete non-overlapping partition of all 384 rows -> 153,600 pixels
-        self.assertEqual(
-            sum((z["col_max"] - z["col_min"] + 1) * (z["row_max"] - z["row_min"] + 1) for z in zones),
-            153600,
+        compare_detailed_stats(
+            t, s_all, gt.detailed_stats(0, 399, 0, 383, idx_6000, "zoh", True), "scc46_6000.zoh_all"
         )
 
-        q_indices = [
-            gt.charge_index(1500.0),
-            gt.charge_index(6000.0),
-            gt.charge_index(18000.0),
-            gt.charge_index(33000.0),
-        ]
+        # Fixed-length dataset: ZOH == Raw identically
+        t.check_exact(s_act, res_raw_active["chip_summaries"][0], "scc46_6000.zoh_eq_raw_active")
+        t.check_exact(s_all, res_raw_all["chip_summaries"][0], "scc46_6000.zoh_eq_raw_all")
 
+    # ------------------------------------------------------------------
+    # 6. Scc46 All 4 Anatomical Irradiation Row Zones & Pixel Inspection
+    # ------------------------------------------------------------------
+    def test_06_scc46_irradiation_zones_and_pixels(self) -> None:
+        gt = self.gt_scc46
+        t = self.tracker
+        charge_indices = [gt.charge_index(q) for q in (1500.0, 6000.0, 18000.0, 33000.0)]
+        idx_6000 = gt.charge_index(6000.0)
+
+        # Pick 1 permanently dead pixel and 1 high-threshold (unhit at 6000e- but alive overall) pixel from GT
+        dead_pid, dead_c, dead_r = gt.dead_pixels[0]
+        unhit_alive_mask = (gt.tot_zoh_f64[idx_6000] == 0.0) & (gt.dead_mask == 0)
+        ua_cols, ua_rows = np.nonzero(unhit_alive_mask)
+        t.check_exact(int(len(ua_cols)), 5734 - 3615, "scc46.unhit_at_6000_but_alive_count")
+        ua_c, ua_r = int(ua_cols[0]), int(ua_rows[0])
+
+        test_pixels = [(0, 0), (399, 383), (dead_c, dead_r), (ua_c, ua_r)]
+
+        saved_by_iz: Dict[bool, Dict[str, Any]] = {}
         for include_zero in (False, True):
-            tag = f"scc46_zones_inc0={int(include_zero)}"
-            gt_res = gt.compare_regions(zones, q_indices, mode="zoh", include_zero=include_zero)
+            for mode in ("zoh", "raw"):
+                tag = f"scc46.{mode}.iz{int(include_zero)}"
+                res = run_verify_cli(
+                    SCC46_ROOT,
+                    mode=mode,
+                    include_zero=include_zero,
+                    charge_indices=charge_indices,
+                    regions=SCC46_REGIONS,
+                    pixels=test_pixels,
+                )
 
-            cpp_zoh = run_cpp_fast_stats(ds.cache_path, zones, q_indices, mode="zoh", include_zero=include_zero)
-            cpp_raw = run_cpp_fast_stats(ds.cache_path, zones, q_indices, mode="raw", include_zero=include_zero)
-            py_cpp = ds.compare_regions(zones, q_indices, mode="zoh", include_zero=include_zero, _force_numpy=False)
-            py_np = ds.compare_regions(zones, q_indices, mode="zoh", include_zero=include_zero, _force_numpy=True)
-            _, _, http_res = http_post_json(
-                self.base_url,
-                "/api/compare_regions",
-                {
-                    "regions": zones,
-                    "charge_indices": q_indices,
-                    "mode": "zoh",
-                    "include_zero": include_zero,
-                },
+                gt_cmp = gt.compare_regions(SCC46_REGIONS, charge_indices, mode, include_zero)
+                cli_cmp = res["compare_regions"]
+                t.check_exact(len(cli_cmp["regions"]), len(SCC46_REGIONS), f"{tag}.regions.len")
+
+                for ar, er in zip(cli_cmp["regions"], gt_cmp["regions"]):
+                    rtag = f"{tag}.reg[{er['name']}]"
+                    t.check_exact(ar["n_pixels"], er["n_pixels"], f"{rtag}.n_pixels")
+                    t.check_exact(ar["n_dead_all_pulses"], er["n_dead_all_pulses"], f"{rtag}.n_dead")
+                    t.check_exact(len(ar["full_curve"]), gt.n_charges, f"{rtag}.full_curve.len")
+                    for k in range(gt.n_charges):
+                        t.check_exact(ar["full_curve"][k]["missing_count"], 0, f"{rtag}.fc[{k}].zero_missing")
+                        compare_step_stats(t, ar["full_curve"][k], er["full_curve"][k], f"{rtag}.fc[{k}]")
+                    for qi, k in enumerate(charge_indices):
+                        compare_detailed_stats(t, ar["at_charges"][qi], er["at_charges"][qi], f"{rtag}.q[{k}]")
+
+                compare_pairwise(t, cli_cmp["pairwise"], gt_cmp["pairwise"], f"{tag}.pairwise")
+
+                gt_pix = gt.inspect_pixels(test_pixels, charge_indices, SCC46_REGIONS, mode, include_zero)
+                compare_pixel_reports(t, res["inspect_pixels"], gt_pix, f"{tag}.pixels")
+
+                if mode == "zoh":
+                    saved_by_iz[include_zero] = res
+                else:
+                    # Verify ZOH and Raw produce bit-identical analytics on Scc46
+                    zoh_ref = saved_by_iz[include_zero]
+                    t.check_exact(res["chip_summaries"], zoh_ref["chip_summaries"], f"{tag}.zoh_eq_raw.chip")
+                    t.check_exact(
+                        res["compare_regions"]["regions"],
+                        zoh_ref["compare_regions"]["regions"],
+                        f"{tag}.zoh_eq_raw.regions",
+                    )
+                    t.check_exact(
+                        res["compare_regions"]["pairwise"],
+                        zoh_ref["compare_regions"]["pairwise"],
+                        f"{tag}.zoh_eq_raw.pairwise",
+                    )
+                    t.check_exact(res["inspect_pixels"], zoh_ref["inspect_pixels"], f"{tag}.zoh_eq_raw.pixels")
+
+    # ------------------------------------------------------------------
+    # 7. Bit-for-Bit Binary Dumps (--dump-map, --dump-least, --dump-dead)
+    # ------------------------------------------------------------------
+    def test_07_bit_for_bit_binary_dumps(self) -> None:
+        t = self.tracker
+        with tempfile.TemporaryDirectory(prefix="itk_verify_bin_") as tmpdir:
+            tmp = Path(tmpdir)
+
+            # Scc7: ZOH & Raw maps at 4 charges + least_charge + dead_mask
+            scc7_indices = [self.gt_scc7.charge_index(q) for q in (1500.0, 6000.0, 32000.0, 33000.0)]
+            scc7_zoh_files = [(k, tmp / f"scc7_zoh_{k}.bin") for k in scc7_indices]
+            scc7_raw_files = [(k, tmp / f"scc7_raw_{k}.bin") for k in scc7_indices]
+            scc7_least_file = tmp / "scc7_least.bin"
+            scc7_dead_file = tmp / "scc7_dead.bin"
+
+            run_verify_cli(
+                SCC7_ROOT,
+                mode="zoh",
+                charge_indices=[scc7_indices[1]],
+                dump_maps=scc7_zoh_files,
+                dump_least=scc7_least_file,
+                dump_dead=scc7_dead_file,
+            )
+            run_verify_cli(
+                SCC7_ROOT,
+                mode="raw",
+                charge_indices=[scc7_indices[1]],
+                dump_maps=scc7_raw_files,
             )
 
-            # Verify zone dead pixels sum to exactly 3,615
-            self.assertEqual(sum(r["n_dead_all_pulses"] for r in gt_res["regions"]), 3615)
+            for k, p in scc7_zoh_files:
+                assert_float32_bit_exact(t, p.read_bytes(), self.gt_scc7.tot_zoh_f32[k], f"scc7.dump.zoh[{k}]")
+            for k, p in scc7_raw_files:
+                assert_float32_bit_exact(t, p.read_bytes(), self.gt_scc7.tot_raw_f32[k], f"scc7.dump.raw[{k}]")
+            assert_float32_bit_exact(
+                t, scc7_least_file.read_bytes(), self.gt_scc7.least_charge_f32, "scc7.dump.least_charge"
+            )
+            scc7_dead_arr = np.frombuffer(scc7_dead_file.read_bytes(), dtype=np.uint8).reshape(GT_N_COLS, GT_N_ROWS)
+            if not np.array_equal(scc7_dead_arr, self.gt_scc7.dead_mask):
+                raise AssertionError("Scc7 dead_mask binary dump does not match independent ground truth!")
+            t.exact_checks += GT_TOTAL_PIXELS
 
-            for src_name, res in [
-                (f"{tag}.cpp_zoh", cpp_zoh),
-                (f"{tag}.cpp_raw", cpp_raw),
-                (f"{tag}.py_cpp", py_cpp),
-                (f"{tag}.py_np", py_np),
-                (f"{tag}.http", http_res),
-            ]:
-                for ri in range(4):
-                    self._assert_region_equal(res["regions"][ri], gt_res["regions"][ri], f"{src_name}.zone[{ri}]")
-                if "pairwise" in res:
-                    self._assert_pairwise_equal(res["pairwise"], gt_res["pairwise"], src_name)
+            # Scc46: ZOH & Raw maps at 3 charges + least_charge + dead_mask (and ZOH == Raw bit-for-bit)
+            scc46_indices = [self.gt_scc46.charge_index(q) for q in (1500.0, 6000.0, 33000.0)]
+            scc46_zoh_files = [(k, tmp / f"scc46_zoh_{k}.bin") for k in scc46_indices]
+            scc46_raw_files = [(k, tmp / f"scc46_raw_{k}.bin") for k in scc46_indices]
+            scc46_least_file = tmp / "scc46_least.bin"
+            scc46_dead_file = tmp / "scc46_dead.bin"
 
-    # -----------------------------------------------------------------------
-    # TEST 7: Binary Endpoints Bit-for-Bit Verification (Scc7 & Scc46)
-    # -----------------------------------------------------------------------
-
-    def _assert_f32_bit_exact(self, actual: np.ndarray, expected: np.ndarray, label: str) -> None:
-        self.assertEqual(actual.shape, expected.shape, f"{label} shape mismatch")
-        self.assertEqual(actual.dtype, np.dtype("<f4"), f"{label} dtype mismatch")
-        self.assertTrue(
-            np.array_equal(actual, expected, equal_nan=True),
-            f"{label}: Float32 array values/NaNs differ from independent ground truth!",
-        )
-        # Strict IEEE-754 uint32 bit-level equality on all non-NaN entries
-        valid = ~np.isnan(expected)
-        actual_bits = actual.view(np.uint32)[valid]
-        expected_bits = expected.view(np.uint32)[valid]
-        self.assertTrue(
-            np.array_equal(actual_bits, expected_bits),
-            f"{label}: IEEE-754 Float32 bit representation differs on non-NaN pixels!",
-        )
-
-    def test_07_binary_endpoints_bit_for_bit(self) -> None:
-        for ds_label, root_path, gt in [
-            ("scc7", SCC7_ROOT, self.gt_scc7),
-            ("scc46", SCC46_ROOT, self.gt_scc46),
-        ]:
-            self._load_over_http(root_path)
-            q16 = 16
-
-            # 1) /api/chip_map?charge_idx=16&mode=zoh
-            st, hdrs, raw_bytes = http_get_bytes(self.base_url, f"/api/chip_map?charge_idx={q16}&mode=zoh")
-            self.assertEqual(st, 200)
-            self.assertEqual(hdrs.get("X-Cols"), "400")
-            self.assertEqual(hdrs.get("X-Rows"), "384")
-            self.assertEqual(hdrs.get("X-Mode"), "zoh")
-            self.assertEqual(len(raw_bytes), GT_TOTAL_PIXELS * 4)
-            arr_zoh = np.frombuffer(raw_bytes, dtype="<f4").reshape((400, 384))
-            self._assert_f32_bit_exact(arr_zoh, gt.tot_zoh_f32[q16], f"{ds_label}_chip_map_zoh_q16")
-
-            # 2) /api/chip_map?charge_idx=16&mode=raw
-            st, hdrs, raw_bytes = http_get_bytes(self.base_url, f"/api/chip_map?charge_idx={q16}&mode=raw")
-            self.assertEqual(st, 200)
-            self.assertEqual(hdrs.get("X-Cols"), "400")
-            self.assertEqual(hdrs.get("X-Rows"), "384")
-            self.assertEqual(hdrs.get("X-Mode"), "raw")
-            self.assertEqual(len(raw_bytes), GT_TOTAL_PIXELS * 4)
-            arr_raw = np.frombuffer(raw_bytes, dtype="<f4").reshape((400, 384))
-            self._assert_f32_bit_exact(arr_raw, gt.tot_raw_f32[q16], f"{ds_label}_chip_map_raw_q16")
-
-            # 3) /api/least_charge
-            st, hdrs, raw_bytes = http_get_bytes(self.base_url, "/api/least_charge")
-            self.assertEqual(st, 200)
-            self.assertEqual(hdrs.get("X-Cols"), "400")
-            self.assertEqual(hdrs.get("X-Rows"), "384")
-            self.assertEqual(len(raw_bytes), GT_TOTAL_PIXELS * 4)
-            arr_lc = np.frombuffer(raw_bytes, dtype="<f4").reshape((400, 384))
-            self._assert_f32_bit_exact(arr_lc, gt.least_charge_f32, f"{ds_label}_least_charge")
-
-            # 4) /api/dead_mask
-            st, hdrs, raw_bytes = http_get_bytes(self.base_url, "/api/dead_mask")
-            self.assertEqual(st, 200)
-            self.assertEqual(hdrs.get("X-Cols"), "400")
-            self.assertEqual(hdrs.get("X-Rows"), "384")
-            self.assertEqual(int(hdrs.get("X-Dead-Count", "-1")), gt.total_dead_pixels)
-            self.assertEqual(len(raw_bytes), GT_TOTAL_PIXELS)
-            arr_dm = np.frombuffer(raw_bytes, dtype=np.uint8).reshape((400, 384))
-            self.assertTrue(
-                np.array_equal(arr_dm, gt.dead_mask),
-                f"{ds_label}_dead_mask: bit-for-bit Uint8 mismatch!",
+            run_verify_cli(
+                SCC46_ROOT,
+                mode="zoh",
+                charge_indices=[scc46_indices[1]],
+                dump_maps=scc46_zoh_files,
+                dump_least=scc46_least_file,
+                dump_dead=scc46_dead_file,
+            )
+            run_verify_cli(
+                SCC46_ROOT,
+                mode="raw",
+                charge_indices=[scc46_indices[1]],
+                dump_maps=scc46_raw_files,
             )
 
-    # -----------------------------------------------------------------------
-    # TEST 8: Export Endpoints & Full Codebase Zero-Fit Audit
-    # -----------------------------------------------------------------------
+            for (k, pz), (_, pr) in zip(scc46_zoh_files, scc46_raw_files):
+                zb = pz.read_bytes()
+                rb = pr.read_bytes()
+                assert_float32_bit_exact(t, zb, self.gt_scc46.tot_zoh_f32[k], f"scc46.dump.zoh[{k}]")
+                assert_float32_bit_exact(t, rb, self.gt_scc46.tot_raw_f32[k], f"scc46.dump.raw[{k}]")
+                t.check_exact(zb, rb, f"scc46.dump.zoh_eq_raw_bytes[{k}]")
+            assert_float32_bit_exact(
+                t, scc46_least_file.read_bytes(), self.gt_scc46.least_charge_f32, "scc46.dump.least_charge"
+            )
+            scc46_dead_arr = np.frombuffer(scc46_dead_file.read_bytes(), dtype=np.uint8).reshape(GT_N_COLS, GT_N_ROWS)
+            if not np.array_equal(scc46_dead_arr, self.gt_scc46.dead_mask):
+                raise AssertionError("Scc46 dead_mask binary dump does not match independent ground truth!")
+            t.exact_checks += GT_TOTAL_PIXELS
 
-    def test_08_exports_and_zero_fit_audit(self) -> None:
-        # Check static index.html serves cleanly
-        st_idx, _, idx_bytes = http_get_bytes(self.base_url, "/")
-        self.assertEqual(st_idx, 200)
-        self.assertIn(b"<!DOCTYPE html>", idx_bytes)
+    # ------------------------------------------------------------------
+    # 8. Native C++ Exports (--export-csv & --export-macro)
+    # ------------------------------------------------------------------
+    def test_08_native_exports_csv_and_root_macro(self) -> None:
+        t = self.tracker
+        forbidden_re = re.compile(r"TF1|curve_fit|polyfit|->Fit\(|\.Fit\(|least_squares")
 
-        self._load_over_http(SCC7_ROOT)
-        gt = self.gt_scc7
-        q6000 = gt.charge_index(6000.0)
-        regions = [
-            {"id": "secA", "name": "Cols 0-249", "col_min": 0, "col_max": 249, "row_min": 0, "row_max": 383},
-            {"id": "secB", "name": "Cols 250-399", "col_min": 250, "col_max": 399, "row_min": 0, "row_max": 383},
+        def parse_opt_float(val: str) -> Optional[float]:
+            s = val.strip()
+            return None if s == "" else float(s)
+
+        cases = [
+            ("scc7_zoh", SCC7_ROOT, self.gt_scc7, "zoh", False, SCC7_REGIONS[:4], [(0, 0), (5, 139), (399, 383)]),
+            ("scc7_raw", SCC7_ROOT, self.gt_scc7, "raw", False, SCC7_REGIONS[:3], [(0, 0), (250, 0)]),
+            ("scc46_zoh", SCC46_ROOT, self.gt_scc46, "zoh", True, SCC46_REGIONS, [(0, 0), self.gt_scc46.dead_pixels[0][1:]]),
         ]
-        pixels = [{"col": 0, "row": 0}, {"pixID": 2059}]
 
-        # 1) /api/export_root_macro
-        st_m, _, macro_resp = http_post_json(
-            self.base_url,
-            "/api/export_root_macro",
-            {
-                "charge_indices": [q6000],
-                "regions": regions,
-                "pixels": pixels,
-                "mode": "zoh",
-                "include_zero": False,
-            },
-        )
-        self.assertEqual(st_m, 200)
-        self.assertTrue(macro_resp["filename"].endswith(".C"))
-        code = macro_resp["code"]
-        self.assertGreater(len(code), 500)
-        self.assertIn("Cols 0-249", code)
-        self.assertIn("Cols 250-399", code)
-        self.assertIn("2059", code)
-        self.assertIn("CalibrationTree", code)
+        with tempfile.TemporaryDirectory(prefix="itk_verify_exp_") as tmpdir:
+            tmp = Path(tmpdir)
+            for tag, root_path, gt, mode, iz, regs, pixs in cases:
+                q_idxs = [gt.charge_index(6000.0), gt.charge_index(32000.0)]
+                csv_path = tmp / f"{tag}.csv"
+                macro_path = tmp / f"{tag}.C"
 
-        # Zero fit tokens inside exported ROOT macro!
+                run_verify_cli(
+                    root_path,
+                    mode=mode,
+                    include_zero=iz,
+                    charge_indices=q_idxs,
+                    regions=regs,
+                    pixels=pixs,
+                    export_csv=csv_path,
+                    export_macro=macro_path,
+                )
+
+                # --- Verify CSV ---
+                csv_text = csv_path.read_text(encoding="utf-8")
+                t.check_exact(len(csv_text) > 100, True, f"{tag}.csv.nonempty")
+                sections: Dict[str, List[str]] = {}
+                cur_sec: Optional[str] = None
+                for line in csv_text.splitlines():
+                    stripped = line.strip()
+                    if not stripped or stripped.startswith("#"):
+                        continue
+                    if stripped.startswith("[") and stripped.endswith("]"):
+                        cur_sec = stripped[1:-1]
+                        sections[cur_sec] = []
+                    elif cur_sec is not None:
+                        sections[cur_sec].append(line)
+
+                t.check_exact("REGION_COMPARISON" in sections, True, f"{tag}.csv.has_regions")
+                t.check_exact("PAIRWISE_DIFFERENCES" in sections, True, f"{tag}.csv.has_pairwise")
+                t.check_exact("PINNED_PIXELS" in sections, True, f"{tag}.csv.has_pixels")
+
+                gt_cmp = gt.compare_regions(regs, q_idxs, mode, iz)
+                gt_pix = gt.inspect_pixels(pixs, q_idxs, regs, mode, iz)
+
+                # Check [REGION_COMPARISON]
+                reg_rows = list(csv.DictReader(io.StringIO("\n".join(sections["REGION_COMPARISON"]))))
+                t.check_exact(len(reg_rows), len(regs) * len(q_idxs), f"{tag}.csv.reg_rows.len")
+                idx_r = 0
+                for er in gt_cmp["regions"]:
+                    for eq in er["at_charges"]:
+                        row = reg_rows[idx_r]
+                        idx_r += 1
+                        rlbl = f"{tag}.csv.reg[{er['name']}@idx{eq['charge_idx']}]"
+                        t.check_exact(row["region_name"], er["name"], f"{rlbl}.name")
+                        t.check_exact(int(row["n_pixels"]), er["n_pixels"], f"{rlbl}.n_pixels")
+                        t.check_exact(int(row["n_dead_all_pulses"]), er["n_dead_all_pulses"], f"{rlbl}.n_dead")
+                        t.check_exact(int(row["charge_idx"]), eq["charge_idx"], f"{rlbl}.charge_idx")
+                        t.check_float(parse_opt_float(row["mean_tot"]), eq["mean"], f"{rlbl}.mean", abs_tol=1e-4, is_csv=True)
+                        t.check_float(parse_opt_float(row["std_tot"]), eq["std"], f"{rlbl}.std", abs_tol=1e-4, is_csv=True)
+                        t.check_float(parse_opt_float(row["median_tot"]), eq["median"], f"{rlbl}.median", abs_tol=1e-4, is_csv=True)
+                        t.check_float(parse_opt_float(row["min_tot"]), eq["min"], f"{rlbl}.min", abs_tol=1e-4, is_csv=True)
+                        t.check_float(parse_opt_float(row["max_tot"]), eq["max"], f"{rlbl}.max", abs_tol=1e-4, is_csv=True)
+                        t.check_exact(int(row["active_count"]), eq["active_count"], f"{rlbl}.active_count")
+                        t.check_exact(int(row["zero_count"]), eq["zero_count"], f"{rlbl}.zero_count")
+                        t.check_exact(int(row["missing_count"]), eq["missing_count"], f"{rlbl}.missing_count")
+                        t.check_float(float(row["hit_eff_pct"]), eq["hit_eff_pct"], f"{rlbl}.hit_eff", abs_tol=2e-4, is_csv=True)
+
+                # Check [PAIRWISE_DIFFERENCES]
+                pw_rows = list(csv.DictReader(io.StringIO("\n".join(sections["PAIRWISE_DIFFERENCES"]))))
+                t.check_exact(len(pw_rows), len(gt_cmp["pairwise"]), f"{tag}.csv.pw_rows.len")
+                for row, ep in zip(pw_rows, gt_cmp["pairwise"]):
+                    plbl = f"{tag}.csv.pw[{ep['name_a']}_vs_{ep['name_b']}@idx{ep['charge_idx']}]"
+                    t.check_exact(row["region_a"], ep["name_a"], f"{plbl}.region_a")
+                    t.check_exact(row["region_b"], ep["name_b"], f"{plbl}.region_b")
+                    t.check_float(parse_opt_float(row["mean_a"]), ep["mean_a"], f"{plbl}.mean_a", abs_tol=1e-4, is_csv=True)
+                    t.check_float(parse_opt_float(row["mean_b"]), ep["mean_b"], f"{plbl}.mean_b", abs_tol=1e-4, is_csv=True)
+                    t.check_float(parse_opt_float(row["delta_b_minus_a"]), ep["delta"], f"{plbl}.delta", abs_tol=1e-4, is_csv=True)
+                    t.check_float(parse_opt_float(row["ratio_b_over_a"]), ep["ratio"], f"{plbl}.ratio", abs_tol=1e-4, is_csv=True)
+                    t.check_float(parse_opt_float(row["pct_offset"]), ep["pct_offset"], f"{plbl}.pct_offset", abs_tol=2e-4, is_csv=True)
+
+                # Check [PINNED_PIXELS]
+                px_rows = list(csv.DictReader(io.StringIO("\n".join(sections["PINNED_PIXELS"]))))
+                t.check_exact(len(px_rows), len(pixs) * len(q_idxs), f"{tag}.csv.px_rows.len")
+                idx_p = 0
+                for ep in gt_pix:
+                    for eq in ep["at_charges"]:
+                        row = px_rows[idx_p]
+                        idx_p += 1
+                        plbl = f"{tag}.csv.pix({ep['col']},{ep['row']})@idx{eq['charge_idx']}"
+                        t.check_exact(int(row["pix_id"]), ep["pix_id"], f"{plbl}.pix_id")
+                        t.check_exact(int(row["is_dead_all_pulses"]), int(ep["is_dead_all_pulses"]), f"{plbl}.is_dead")
+                        t.check_float(parse_opt_float(row["least_charge_e"]), ep["least_charge"], f"{plbl}.least", abs_tol=1e-2, is_csv=True)
+                        t.check_float(parse_opt_float(row["pix_tot"]), eq["tot"], f"{plbl}.tot", abs_tol=1e-4, is_csv=True)
+                        t.check_float(parse_opt_float(row["chip_mean"]), eq["vs_chip"]["target_mean"], f"{plbl}.chip_mean", abs_tol=1e-4, is_csv=True)
+                        t.check_float(parse_opt_float(row["delta_vs_chip"]), eq["vs_chip"]["delta"], f"{plbl}.delta", abs_tol=1e-4, is_csv=True)
+                        t.check_float(parse_opt_float(row["zscore_vs_chip"]), eq["vs_chip"]["zscore"], f"{plbl}.zscore", abs_tol=1e-4, is_csv=True)
+
+                # --- Verify ROOT Macro ---
+                macro_text = macro_path.read_text(encoding="utf-8")
+                t.check_exact(len(macro_text) > 500, True, f"{tag}.macro.nonempty")
+                t.check_exact("void itk_analysis(" in macro_text, True, f"{tag}.macro.entry_fn")
+                t.check_exact("N_COLS = 400;" in macro_text, True, f"{tag}.macro.n_cols")
+                t.check_exact("N_ROWS = 384;" in macro_text, True, f"{tag}.macro.n_rows")
+                expected_zoh = "USE_ZOH = true;" if mode == "zoh" else "USE_ZOH = false;"
+                t.check_exact(expected_zoh in macro_text, True, f"{tag}.macro.use_zoh")
+                for r in regs:
+                    reg_lit = f'{{"{r["name"]}", {r["col_min"]}, {r["col_max"]}, {r["row_min"]}, {r["row_max"]}}}'
+                    t.check_exact(reg_lit in macro_text, True, f"{tag}.macro.region[{r['name']}]")
+                for c, r in pixs:
+                    t.check_exact(f"{{{c}, {r}}}" in macro_text, True, f"{tag}.macro.pixel({c},{r})")
+                hits = forbidden_re.findall(macro_text)
+                t.check_exact(hits, [], f"{tag}.macro.zero_fit_functions")
+
+    # ------------------------------------------------------------------
+    # 9. Strict Zero-Fit Codebase Audit
+    # ------------------------------------------------------------------
+    def test_09_strict_zero_fit_codebase_audit(self) -> None:
+        t = self.tracker
         forbidden_patterns = [
-            (r"\bTF1\b", "TF1"),
-            (r"\bcurve_fit\b", "curve_fit"),
-            (r"\bpolyfit\b", "polyfit"),
-            (r"->\s*Fit\s*\(", "->Fit("),
-            (r"\.\s*Fit\s*\(", ".Fit("),
-            (r"\bleast_squares\b", "least_squares"),
+            ("TF1", re.compile(r"\bTF1\b")),
+            ("curve_fit", re.compile(r"\bcurve_fit\b")),
+            ("polyfit", re.compile(r"\bpolyfit\b")),
+            ("->Fit(", re.compile(r"->Fit\s*\(")),
+            (".Fit(", re.compile(r"\.Fit\s*\(")),
+            ("least_squares", re.compile(r"\bleast_squares\b")),
         ]
-        for pat, desc in forbidden_patterns:
-            self.assertIsNone(
-                re.search(pat, code),
-                f"Forbidden fit pattern '{desc}' found in exported ROOT macro!",
-            )
 
-        # 2) /api/export_csv
-        st_c, hdrs_c, csv_bytes = http_post_bytes(
-            self.base_url,
-            "/api/export_csv",
-            {
-                "charge_indices": [q6000],
-                "regions": regions,
-                "pixels": pixels,
-                "mode": "raw",
-                "include_zero": False,
-            },
-        )
-        self.assertEqual(st_c, 200)
-        self.assertIn("text/csv", hdrs_c.get("Content-Type", ""))
-        csv_text = csv_bytes.decode("utf-8")
-        rows = list(csv.reader(io.StringIO(csv_text)))
-        flat_text = "\n".join(",".join(r) for r in rows)
-        self.assertIn("[REGION_COMPARISON]", flat_text)
-        self.assertIn("[PAIRWISE_DIFFERENCES]", flat_text)
-        self.assertIn("[PINNED_PIXELS]", flat_text)
+        candidates: List[Path] = []
+        for sub in ("src", "engine", "tools"):
+            sub_dir = APP_DIR / sub
+            if sub_dir.is_dir():
+                for p in sorted(sub_dir.rglob("*")):
+                    if p.is_file():
+                        candidates.append(p)
+        for root_file in ("CMakeLists.txt", "build_windows.bat"):
+            p = APP_DIR / root_file
+            if p.is_file():
+                candidates.append(p)
 
-        # Parse CSV numbers and verify against independent GT (Scc7 Raw @ 6000 e-)
-        gt_raw = gt.compare_regions(regions, [q6000], mode="raw", include_zero=False)
-        gt_means = {
-            "Cols 0-249": gt_raw["regions"][0]["at_charges"][0]["mean"],
-            "Cols 250-399": gt_raw["regions"][1]["at_charges"][0]["mean"],
-        }
-        found_csv_regions: Dict[str, float] = {}
-        in_reg_sec = False
-        for r in rows:
-            if not r:
-                in_reg_sec = False
-                continue
-            if r[0] == "[REGION_COMPARISON]":
-                in_reg_sec = True
-                continue
-            if in_reg_sec and r[0] != "charge_idx" and len(r) >= 12:
-                found_csv_regions[r[2]] = float(r[11])
-
-        self.assertEqual(set(found_csv_regions.keys()), set(gt_means.keys()))
-        for rname, gt_m in gt_means.items():
-            self.tracker.record(found_csv_regions[rname], gt_m, f"export_csv.{rname}.mean")
-
-        # 3) Full Codebase Zero-Fit Audit across ALL source files in ITK App
-        source_exts = {".cpp", ".h", ".c", ".py", ".js", ".html", ".css"}
+        # Exclude third_party/ and tests/verify_math.py explicitly
         self_path = Path(__file__).resolve()
+        scanned: List[Path] = []
         violations: List[str] = []
-        scanned_files = 0
-
-        for path in sorted(APP_DIR.rglob("*")):
-            if not path.is_file():
+        for p in candidates:
+            rp = p.resolve()
+            if rp == self_path or "third_party" in rp.parts:
                 continue
-            if path.resolve() == self_path:
-                continue
-            if any(part.startswith(".") or part == "__pycache__" for part in path.relative_to(APP_DIR).parts):
-                continue
-            if path.suffix.lower() not in source_exts:
-                continue
-            scanned_files += 1
-            text = path.read_text(encoding="utf-8", errors="ignore")
+            scanned.append(rp)
+            text = rp.read_text(encoding="utf-8", errors="ignore")
             for lineno, line in enumerate(text.splitlines(), start=1):
-                for pat, desc in forbidden_patterns:
-                    if re.search(pat, line):
-                        violations.append(f"{path.relative_to(APP_DIR)}:{lineno} [{desc}]: {line.strip()}")
+                for pname, rx in forbidden_patterns:
+                    if rx.search(line):
+                        violations.append(f"{rp.relative_to(APP_DIR)}:{lineno}: matched {pname!r} -> {line.strip()}")
 
-        self.assertGreater(scanned_files, 5, "Expected to scan ITK App source files")
-        self.assertEqual(
-            violations,
-            [],
-            f"ZERO-FIT AUDIT FAILED! Found {len(violations)} violation(s):\n" + "\n".join(violations),
-        )
-        print(f"\n[Zero-Fit Audit] Scanned {scanned_files} source files in ITK App -> 0 fit functions found.")
+        type(self).audit_files_scanned = len(scanned)
+        type(self).audit_fit_hits = len(violations)
+        t.check_exact(len(scanned) > 0, True, "audit.scanned_files_gt_0")
+        t.check_exact(violations, [], "audit.zero_fit_occurrences")
+
+
+def main() -> int:
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestNativeITKCoreVerification)
+    runner = unittest.TextTestRunner(verbosity=2)
+    result = runner.run(suite)
+
+    tracker = TestNativeITKCoreVerification.tracker
+    print("\n" + "=" * 78)
+    print("INDEPENDENT NATIVE C++17 NUMERICAL VERIFICATION SUMMARY")
+    print("=" * 78)
+    print(f"CLI Binary Verified : {VERIFY_CLI_EXE}")
+    print(f"Tests Run           : {result.testsRun}")
+    print(f"Failures / Errors   : {len(result.failures)} / {len(result.errors)}")
+    print(f"Total Assertions    : {tracker.total_checks:,} "
+          f"(float: {tracker.float_checks:,}, exact/bit/int: {tracker.exact_checks:,})")
+    print(f"Max Core Float Error: {tracker.max_abs_err:.3e}  @ {tracker.max_abs_label}")
+    print(f"Max CSV Round Error : {tracker.csv_max_abs_err:.3e}  @ {tracker.csv_max_abs_label}")
+    print(f"Zero-Fit Audit      : {TestNativeITKCoreVerification.audit_files_scanned} first-party files scanned, "
+          f"{TestNativeITKCoreVerification.audit_fit_hits} fit occurrences")
+    print("=" * 78)
+    return 0 if result.wasSuccessful() else 1
 
 
 if __name__ == "__main__":
-    loader = unittest.TestLoader()
-    suite = loader.loadTestsFromTestCase(TestITKAppMathVerification)
-    runner = unittest.TextTestRunner(verbosity=2)
-    result = runner.run(suite)
-    sys.exit(0 if result.wasSuccessful() else 1)
+    sys.exit(main())

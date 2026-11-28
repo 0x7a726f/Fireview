@@ -1,26 +1,29 @@
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-.venv/
-venv/
-*.egg-info/
+# Build outputs
+build/
+engine/build/
+*.exe
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+engine/itk_root_extractor
 
-# Binary cache & temporary uploads
+# Binary cache & temporary files
 .itk_cache/
 *.itkbin
 *.itkbin.tmp
-
-# Build artifacts (source C++ / Makefile / CMakeLists are tracked)
-engine/build/
-engine/*.o
-engine/*.obj
-engine/*.exe
-engine/itk_fast_stats
-engine/itk_root_extractor
+imgui.ini
 
 # Large CERN ROOT calibration data files (loaded dynamically by user)
 *.root
+
+# Python (optional tools/tests)
+__pycache__/
+*.py[cod]
+.venv/
+venv/
 
 # OS / Editor
 .DS_Store
