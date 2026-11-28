@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+
+# Binary cache & temporary uploads
+.itk_cache/
+*.itkbin
+*.itkbin.tmp
+
+# Build artifacts (source C++ / Makefile / CMakeLists are tracked)
+engine/build/
+engine/*.o
+engine/*.obj
+engine/*.exe
+engine/itk_fast_stats
+engine/itk_root_extractor
+
+# Large CERN ROOT calibration data files (loaded dynamically by user)
+*.root
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

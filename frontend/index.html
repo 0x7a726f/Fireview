@@ -1,0 +1,624 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ATLAS ITkPixV2 Masterboard — Empirical Pixel Calibration Suite</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Thin Top Progress Bar -->
+  <div id="loadingBar" class="loading-bar" aria-hidden="true"></div>
+
+  <!-- Full-Window Drag-and-Drop Overlay -->
+  <div id="dropOverlay" class="drop-overlay hidden" aria-hidden="true">
+    <div class="drop-card">
+      <svg class="drop-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75">
+        <path d="M12 3v12m0 0l-4-4m4 4l4-4" stroke-linecap="round" stroke-linejoin="round" />
+        <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
+      <h2>Drop CERN <code>.root</code> Calibration File</h2>
+      <p>Instantly uploads to local cache, builds binary acceleration cache, and renders all 153,600 pixels.</p>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+  <!-- ===================================================================== -->
+  <!-- TOP HEADER BAR                                                        -->
+  <!-- ===================================================================== -->
+  <header class="app-header">
+    <div class="header-row header-primary">
+      <!-- Brand -->
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 28 28" fill="none">
+            <rect x="2" y="2" width="10" height="10" rx="2.5" fill="var(--accent)" />
+            <rect x="16" y="2" width="10" height="10" rx="2.5" fill="var(--accent-2)" />
+            <rect x="2" y="16" width="10" height="10" rx="2.5" fill="var(--emerald)" />
+            <rect x="16" y="16" width="10" height="10" rx="2.5" fill="var(--amber)" />
+          </svg>
+        </div>
+        <div class="brand-text">
+          <div class="brand-title">
+            ATLAS ITkPixV2 Masterboard
+            <span id="engineBadge" class="badge badge-engine" title="Active numerical backend and file load latency">Ready</span>
+            <span class="badge badge-nofit" title="All metrics and plots are 100% empirical — zero parametric fits">Empirical · No Fits</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- File Selector & Native OS File Picker -->
+      <div class="file-controls">
+        <div class="select-wrap" title="Discovered .root calibration files in workspace & recent history">
+          <select id="fileSelect" class="select-input" aria-label="Select calibration ROOT file">
+            <option value="">Discovering .root files...</option>
+          </select>
+        </div>
+        <button id="btnBrowse" class="btn btn-primary" title="Open native OS file picker to load any .root file">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75">
+            <path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h3.38a1.5 1.5 0 0 1 1.06.44l1.12 1.12c.28.28.66.44 1.06.44H15.5A1.5 1.5 0 0 1 17 8.5v6A1.5 1.5 0 0 1 15.5 16h-11A1.5 1.5 0 0 1 3 14.5v-8Z" />
+          </svg>
+          Open .root File…
+        </button>
+        <button id="btnRebuild" class="btn btn-ghost btn-icon" title="Force rebuild binary .itkbin cache for current file" aria-label="Force rebuild cache">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75">
+            <path d="M16.5 10a6.5 6.5 0 1 1-1.9-4.6M16.5 3.5v3.5H13" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+      </div>
+
+      <!-- Global Evaluation Mode & Theme Controls -->
+      <div class="global-toggles">
+        <div class="segmented" role="group" aria-label="Reconstruction mode" title="ZOH Reconstructed recovers plateau-deduplicated charge steps (e.g., Scc7) matching 7th/8th Analysis. Raw Tree uses only explicitly recorded entries (omitted steps = NaN).">
+          <button id="btnModeZoh" class="seg-btn active" data-mode="zoh">ZOH Reconstructed</button>
+          <button id="btnModeRaw" class="seg-btn" data-mode="raw">Raw Tree</button>
+        </div>
+
+        <div class="segmented" role="group" aria-label="Zero ToT averaging mode" title="Active Only averages over pixels with ToT > 0 (matching 7th/8th Analysis). Include ToT=0 averages over all non-NaN pixels including unhit ToT = 0.">
+          <button id="btnActiveOnly" class="seg-btn active" data-inczero="0">Active (ToT&gt;0)</button>
+          <button id="btnIncludeZero" class="seg-btn" data-inczero="1">Include ToT=0</button>
+        </div>
+
+        <button id="btnTheme" class="btn btn-ghost btn-icon" title="Switch between Dark Masterboard and Light CERN Paper Mode" aria-label="Toggle Light/Dark theme">
+          <svg id="iconSun" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75">
+            <circle cx="10" cy="10" r="3.5" />
+            <path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4" stroke-linecap="round" />
+          </svg>
+          <svg id="iconMoon" class="hidden" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75">
+            <path d="M16.2 12.6A6.8 6.8 0 0 1 7.4 3.8a6.8 6.8 0 1 0 8.8 8.8Z" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <!-- Global Charge Scrubber Bar -->
+    <div class="header-row header-scrubber">
+      <div class="scrubber-left">
+        <span class="scrubber-label">INJECTED CHARGE</span>
+        <button id="btnPlay" class="btn btn-ghost btn-xs" title="Animate smoothly across all charge steps">
+          <svg id="iconPlay" viewBox="0 0 16 16" fill="currentColor"><path d="M4.5 3.2v9.6L13 8 4.5 3.2Z"/></svg>
+          <svg id="iconPause" class="hidden" viewBox="0 0 16 16" fill="currentColor"><rect x="3.5" y="3" width="3" height="10" rx="0.8"/><rect x="9.5" y="3" width="3" height="10" rx="0.8"/></svg>
+        </button>
+        <button id="btnPrevQ" class="btn btn-ghost btn-xs" title="Previous charge step (Left Arrow)">◀</button>
+        <input id="chargeSlider" class="charge-slider" type="range" min="0" max="50" value="16" step="1" aria-label="Charge level slider" />
+        <button id="btnNextQ" class="btn btn-ghost btn-xs" title="Next charge step (Right Arrow)">▶</button>
+      </div>
+
+      <div class="charge-readout-group">
+        <span id="chargeReadout" class="charge-value">— e⁻</span>
+        <span id="chargeStepBadge" class="charge-step">Step — / —</span>
+      </div>
+
+      <div id="quickJumpPills" class="quick-pills" aria-label="Quick charge jumps">
+        <button class="pill-btn" data-target-q="1500">1.5k</button>
+        <button class="pill-btn" data-target-q="3000">3k</button>
+        <button class="pill-btn pill-mip" data-target-q="6000">6k (MIP)</button>
+        <button class="pill-btn" data-target-q="9000">9k</button>
+        <button class="pill-btn" data-target-q="15000">15k</button>
+        <button class="pill-btn" data-target-q="30000">30k</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- ===================================================================== -->
+  <!-- MAIN SPLIT MASTERBOARD WORKSPACE                                      -->
+  <!-- ===================================================================== -->
+  <main class="workspace">
+    <!-- =================================================================== -->
+    <!-- LEFT PANEL: INTERACTIVE WHOLE-CHIP 2D MASTER MAP (400 x 384)        -->
+    <!-- =================================================================== -->
+    <section class="panel panel-map" aria-label="Whole-Chip 2D Master Map">
+      <!-- Map Layer Tabs & Title -->
+      <div class="map-top-bar">
+        <div class="layer-tabs" role="tablist" aria-label="Chip Map Layer">
+          <button class="layer-tab active" data-layer="tot" role="tab" aria-selected="true">ToT Map @ Selected Q</button>
+          <button class="layer-tab" data-layer="least_charge" role="tab" aria-selected="false">Least Charge (ToT&gt;0)</button>
+          <button class="layer-tab" data-layer="dead" role="tab" aria-selected="false">Dead Pixels (ToT=0 ∀Q)</button>
+        </div>
+        <div class="map-meta" id="mapZoomBadge">1.0×</div>
+      </div>
+
+      <!-- Map Interactive Toolbar -->
+      <div class="map-toolbar">
+        <div class="segmented segmented-sm" role="group" aria-label="Map interaction tool">
+          <button class="seg-btn active" data-tool="region" title="Click and drag on the 2D chip map to draw a custom comparison region">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2.5" y="2.5" width="11" height="11" rx="1" stroke-dasharray="2.5 1.5"/></svg>
+            Draw Region
+          </button>
+          <button class="seg-btn" data-tool="pixel" title="Click any pixel on the 2D chip map to pin & inspect it">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v3M8 11.5v3M1.5 8h3M11.5 8h3"/></svg>
+            Pick Pixel
+          </button>
+          <button class="seg-btn" data-tool="pan" title="Drag to pan; mouse wheel always zooms toward cursor in any tool">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M8 2v12M2 8h12M8 2L6 4m2-2l2 2M8 14l-2-2m2 2l2-2M2 8l2-2M2 8l2 2M14 8l-2-2m2 2l-2 2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            Pan &amp; Zoom
+          </button>
+        </div>
+
+        <div class="toolbar-right">
+          <select id="colormapSelect" class="select-input select-sm" title="Heatmap color palette" aria-label="Colormap">
+            <option value="viridis">Viridis</option>
+            <option value="plasma">Plasma</option>
+            <option value="inferno">Inferno</option>
+            <option value="turbo">Turbo</option>
+            <option value="bird">CERN Bird</option>
+          </select>
+
+          <button id="btnSwapAxes" class="btn btn-ghost btn-xs" title="Toggle axis orientation (Default X=Row, Y=Col matches 8th Analysis)">
+            X:Row · Y:Col
+          </button>
+
+          <button id="btnScaleMode" class="btn btn-ghost btn-xs" title="Toggle between Auto scale and Fixed 0–15 BC ToT scale">
+            Scale: Fixed 0–15
+          </button>
+
+          <button id="btnResetZoom" class="btn btn-ghost btn-xs" title="Reset 2D map zoom and pan">Reset</button>
+
+          <button id="btnSaveMapPng" class="btn btn-ghost btn-xs" title="Download high-resolution PNG of current 2D chip map">
+            PNG
+          </button>
+        </div>
+      </div>
+
+      <!-- 60 FPS Canvas Viewport -->
+      <div class="map-viewport" id="mapViewport">
+        <canvas id="chipMapCanvas"></canvas>
+        <div id="mapEmptyState" class="empty-overlay">
+          <div class="empty-box">
+            <h3>No Calibration File Loaded</h3>
+            <p>Select a discovered <code>.root</code> file above, click <strong>Open .root File…</strong>, or drag-and-drop any <code>.root</code> file anywhere onto this window.</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- Live 60 FPS Hover Readout Bar -->
+      <div class="hover-bar" id="hoverBar">
+        <div class="hover-item"><span class="hk">Col</span><span class="hv" id="hvCol">—</span></div>
+        <div class="hover-item"><span class="hk">Row</span><span class="hv" id="hvRow">—</span></div>
+        <div class="hover-item"><span class="hk">pixID</span><span class="hv" id="hvPixId">—</span></div>
+        <div class="hover-item"><span class="hk">ToT</span><span class="hv hv-accent" id="hvTot">—</span></div>
+        <div class="hover-item"><span class="hk">Turn-on Q</span><span class="hv" id="hvTurnOn">—</span></div>
+        <div class="hover-item hover-status"><span class="hk">Status</span><span class="status-pill status-idle" id="hvStatus">Hover chip</span></div>
+      </div>
+
+      <!-- Compact KPI Strip -->
+      <div class="kpi-strip">
+        <div class="kpi-card">
+          <div class="kpi-label">Chip Mean ToT</div>
+          <div class="kpi-val" id="kpiMean">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Spread (σ)</div>
+          <div class="kpi-val" id="kpiStd">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Median</div>
+          <div class="kpi-val" id="kpiMedian">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Active / Hit Eff</div>
+          <div class="kpi-val" id="kpiActive">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Dead (ToT=0 ∀Q)</div>
+          <div class="kpi-val kpi-danger" id="kpiDead">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Kernel Time</div>
+          <div class="kpi-val kpi-muted" id="kpiTime">—</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- RIGHT PANEL: MULTI-TAB ANALYSIS & COMPARISON WORKBENCH              -->
+    <!-- =================================================================== -->
+    <section class="panel panel-workbench" aria-label="Analysis & Comparison Workbench">
+      <nav class="tab-nav" role="tablist">
+        <button class="tab-btn active" data-tab="regions" role="tab" aria-selected="true">
+          Regions &amp; Compare
+          <span class="tab-count" id="tabCountRegions">0</span>
+        </button>
+        <button class="tab-btn" data-tab="pixels" role="tab" aria-selected="false">
+          Pixel Inspector
+          <span class="tab-count" id="tabCountPixels">0</span>
+        </button>
+        <button class="tab-btn" data-tab="profiles" role="tab" aria-selected="false">
+          Profiles &amp; Diagnostics
+        </button>
+        <button class="tab-btn" data-tab="export" role="tab" aria-selected="false">
+          Export &amp; CERN ROOT
+        </button>
+      </nav>
+
+      <div class="tab-body">
+        <!-- =============================================================== -->
+        <!-- TAB 1: REGIONS & COMPARE                                        -->
+        <!-- =============================================================== -->
+        <div id="tab-regions" class="tab-pane active">
+          <!-- Presets & Manual Region Editor -->
+          <div class="card">
+            <div class="card-header">
+              <h3>Region Selection</h3>
+              <div class="preset-bar">
+                <button class="btn btn-chip" id="btnPresetWhole">+ Whole Chip</button>
+                <button class="btn btn-chip" id="btnPresetCol250">+ Cols 0–249 &amp; 250–399</button>
+                <button class="btn btn-chip" id="btnPresetRowZones">+ 4 Irrad. Row Zones</button>
+                <button class="btn btn-chip btn-chip-danger" id="btnClearRegions">Clear All</button>
+              </div>
+            </div>
+
+            <form id="regionForm" class="region-form">
+              <input type="hidden" id="regEditId" value="" />
+              <div class="form-grid">
+                <label class="field field-name">
+                  <span>Name</span>
+                  <input type="text" id="regName" placeholder="e.g. Left Cols" maxlength="40" />
+                </label>
+                <label class="field">
+                  <span>Col Min</span>
+                  <input type="number" id="regColMin" min="0" max="399" value="0" />
+                </label>
+                <label class="field">
+                  <span>Col Max</span>
+                  <input type="number" id="regColMax" min="0" max="399" value="249" />
+                </label>
+                <label class="field">
+                  <span>Row Min</span>
+                  <input type="number" id="regRowMin" min="0" max="383" value="0" />
+                </label>
+                <label class="field">
+                  <span>Row Max</span>
+                  <input type="number" id="regRowMax" min="0" max="383" value="383" />
+                </label>
+                <label class="field field-color">
+                  <span>Color</span>
+                  <input type="color" id="regColor" value="#38bdf8" />
+                </label>
+                <div class="field field-actions">
+                  <button type="submit" class="btn btn-primary btn-sm" id="btnSaveRegion">+ Add</button>
+                  <button type="button" class="btn btn-ghost btn-sm hidden" id="btnCancelEditRegion">Cancel</button>
+                </div>
+              </div>
+            </form>
+
+            <div id="regionList" class="region-list"></div>
+          </div>
+
+          <!-- Specific Charges Multi-Select -->
+          <div class="card">
+            <div class="card-header">
+              <h3>Specific Charges to Compare</h3>
+              <button class="btn btn-chip" id="btnAddCurrentCharge">+ Add Current Q</button>
+            </div>
+            <div id="selectedChargesBar" class="charge-chips"></div>
+          </div>
+
+          <!-- Region Comparison Table -->
+          <div class="card">
+            <div class="card-header">
+              <h3>Region Statistics at Selected Charges</h3>
+              <span class="card-subtitle" id="regionTableSubtitle">Empirical values — no fits</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table" id="regionStatsTable">
+                <thead>
+                  <tr>
+                    <th>Charge</th>
+                    <th>Region</th>
+                    <th class="num">Mean [BC]</th>
+                    <th class="num">σ [BC]</th>
+                    <th class="num">Median</th>
+                    <th class="num">Active / Total</th>
+                    <th class="num">Hit Eff %</th>
+                    <th class="num">Dead</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Pairwise Difference Table -->
+          <div class="card" id="pairwiseCard">
+            <div class="card-header">
+              <h3>Pairwise Region Offsets (B − A, Ratio B/A, % Offset)</h3>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table" id="pairwiseTable">
+                <thead>
+                  <tr>
+                    <th>Charge</th>
+                    <th>Pair (A → B)</th>
+                    <th class="num">Δ&lt;ToT&gt; [BC]</th>
+                    <th class="num">Ratio B/A</th>
+                    <th class="num">% Offset</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Chart 1: Mean ToT vs Charge -->
+          <div class="card chart-card">
+            <div class="card-header">
+              <h3>Mean ToT vs Injected Charge (All 51 Steps · Empirical)</h3>
+              <div class="chart-controls">
+                <label class="chk-label">
+                  <input type="checkbox" id="chkShowSigmaBand" checked />
+                  <span>±1σ Band</span>
+                </label>
+                <button class="btn btn-ghost btn-xs" data-save-chart="chartRegionCurves">PNG</button>
+              </div>
+            </div>
+            <div class="chart-box chart-md">
+              <canvas id="chartRegionCurves"></canvas>
+            </div>
+          </div>
+
+          <!-- Chart 2: ToT Distribution (0.1 BC Bins) -->
+          <div class="card chart-card">
+            <div class="card-header">
+              <h3 id="titleRegionHist">ToT Distribution (0.1 BC Bins)</h3>
+              <div class="chart-controls">
+                <div class="segmented segmented-xs">
+                  <button class="seg-btn active" data-hist-norm="density">Density</button>
+                  <button class="seg-btn" data-hist-norm="counts">Counts</button>
+                </div>
+                <button class="btn btn-ghost btn-xs" data-save-chart="chartRegionHist">PNG</button>
+              </div>
+            </div>
+            <div class="chart-box chart-md">
+              <canvas id="chartRegionHist"></canvas>
+            </div>
+          </div>
+
+          <!-- Chart 3: Delta <ToT> Difference Curve -->
+          <div class="card chart-card" id="deltaChartCard">
+            <div class="card-header">
+              <h3>Δ&lt;ToT&gt; Empirical Difference Curve (Region B − Region A)</h3>
+              <div class="chart-controls">
+                <select id="deltaRegionA" class="select-input select-xs" aria-label="Region A"></select>
+                <span class="muted-text">→</span>
+                <select id="deltaRegionB" class="select-input select-xs" aria-label="Region B"></select>
+                <button class="btn btn-ghost btn-xs" data-save-chart="chartRegionDelta">PNG</button>
+              </div>
+            </div>
+            <div class="chart-box chart-sm">
+              <canvas id="chartRegionDelta"></canvas>
+            </div>
+          </div>
+        </div>
+
+        <!-- =============================================================== -->
+        <!-- TAB 2: SPECIFIC PIXEL INSPECTOR & COMPARISON                    -->
+        <!-- =============================================================== -->
+        <div id="tab-pixels" class="tab-pane">
+          <div class="card">
+            <div class="card-header">
+              <h3>Pin Specific Pixels</h3>
+              <button class="btn btn-chip btn-chip-danger" id="btnClearPixels">Clear All Pixels</button>
+            </div>
+            <form id="pixelForm" class="pixel-form">
+              <div class="pixel-inputs">
+                <label class="field">
+                  <span>Col (0–399)</span>
+                  <input type="number" id="pixColInput" min="0" max="399" placeholder="200" />
+                </label>
+                <label class="field">
+                  <span>Row (0–383)</span>
+                  <input type="number" id="pixRowInput" min="0" max="383" placeholder="192" />
+                </label>
+                <span class="or-divider">or</span>
+                <label class="field field-pixid">
+                  <span>pixID (0–153599)</span>
+                  <input type="number" id="pixIdInput" min="0" max="153599" placeholder="76992" />
+                </label>
+                <button type="submit" class="btn btn-primary btn-sm">+ Pin Pixel</button>
+              </div>
+              <p class="form-hint">Tip: Switch the chip map tool to <strong>Pick Pixel</strong> and click directly on any pixel on the 2D heatmap to pin and compare it instantly.</p>
+            </form>
+          </div>
+
+          <!-- Pinned Pixel Summary Cards -->
+          <div id="pixelCardsContainer" class="pixel-cards"></div>
+
+          <!-- Interactive Pixel vs Region Empirical Trace Chart -->
+          <div class="card chart-card">
+            <div class="card-header">
+              <h3>Pixel vs Region Empirical ToT Traces (No Fits)</h3>
+              <div class="chart-controls">
+                <label class="chk-label" title="Highlight raw-tree measured points vs ZOH plateau-held points">
+                  <input type="checkbox" id="chkPixelRawMarkers" checked />
+                  <span>Raw Markers</span>
+                </label>
+                <label class="chk-label">
+                  <input type="checkbox" id="chkPixelShowRegions" checked />
+                  <span>Regions</span>
+                </label>
+                <button class="btn btn-ghost btn-xs" data-save-chart="chartPixelTraces">PNG</button>
+              </div>
+            </div>
+            <div class="chart-box chart-lg">
+              <canvas id="chartPixelTraces"></canvas>
+            </div>
+          </div>
+
+          <!-- Multi-Charge Pixel vs Region Table -->
+          <div class="card">
+            <div class="card-header">
+              <h3>Multi-Charge Pixel vs Chip &amp; Region Comparison</h3>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table" id="pixelMultiChargeTable">
+                <thead>
+                  <tr>
+                    <th>Charge</th>
+                    <th>Pixel</th>
+                    <th class="num">ToT [BC]</th>
+                    <th class="num">Chip Mean</th>
+                    <th class="num">Δ vs Chip</th>
+                    <th class="num">Z vs Chip</th>
+                    <th class="num">Best Region Δ</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- =============================================================== -->
+        <!-- TAB 3: PROFILES & 7TH/8TH DIAGNOSTICS                           -->
+        <!-- =============================================================== -->
+        <div id="tab-profiles" class="tab-pane">
+          <!-- Row Average Profile -->
+          <div class="card chart-card">
+            <div class="card-header">
+              <h3 id="titleRowProfile">Row Average Profile (384 Rows)</h3>
+              <div class="chart-controls">
+                <label class="chk-label">
+                  <input type="checkbox" id="chkRowRegionBounds" checked />
+                  <span>Region Bounds</span>
+                </label>
+                <button class="btn btn-ghost btn-xs" data-save-chart="chartRowProfile">PNG</button>
+              </div>
+            </div>
+            <div class="chart-box chart-md">
+              <canvas id="chartRowProfile"></canvas>
+            </div>
+          </div>
+
+          <!-- Column Average Profile -->
+          <div class="card chart-card">
+            <div class="card-header">
+              <h3 id="titleColProfile">Column Average Profile (400 Columns)</h3>
+              <div class="chart-controls">
+                <label class="chk-label" title="Show vertical reference line at Column 250 bifurcation boundary">
+                  <input type="checkbox" id="chkCol250Guide" checked />
+                  <span>Col 250 Guide</span>
+                </label>
+                <button class="btn btn-ghost btn-xs" data-save-chart="chartColProfile">PNG</button>
+              </div>
+            </div>
+            <div class="chart-box chart-md">
+              <canvas id="chartColProfile"></canvas>
+            </div>
+          </div>
+
+          <!-- Multi-Charge ToT Distributions (Plot 6 of 7th/8th Analysis) -->
+          <div class="card chart-card">
+            <div class="card-header">
+              <h3>Multi-Charge ToT Distributions (0.1 BC Bins)</h3>
+              <div class="chart-controls">
+                <select id="multiChargeScope" class="select-input select-xs" aria-label="Distribution scope"></select>
+                <div class="segmented segmented-xs">
+                  <button class="seg-btn active" data-mchist-norm="density">Density</button>
+                  <button class="seg-btn" data-mchist-norm="counts">Counts</button>
+                </div>
+                <button class="btn btn-ghost btn-xs" data-save-chart="chartMultiChargeHist">PNG</button>
+              </div>
+            </div>
+            <div class="chart-box chart-md">
+              <canvas id="chartMultiChargeHist"></canvas>
+            </div>
+          </div>
+
+          <!-- Dead Pixels Locator Table -->
+          <div class="card">
+            <div class="card-header">
+              <h3>Permanently Dead Pixels (ToT = 0 ∀Q) <span class="badge badge-danger" id="deadTableCount">0</span></h3>
+              <input type="text" id="deadSearchInput" class="search-input" placeholder="Filter Col, Row, or pixID…" />
+            </div>
+            <p class="form-hint" style="margin-bottom:8px;">Click any dead pixel row to center &amp; zoom the 2D chip map on it and pin it in the Pixel Inspector.</p>
+            <div class="table-wrap table-tall">
+              <table class="data-table table-clickable" id="deadPixelsTable">
+                <thead>
+                  <tr>
+                    <th class="num">#</th>
+                    <th class="num">pixID</th>
+                    <th class="num">Column</th>
+                    <th class="num">Row</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- =============================================================== -->
+        <!-- TAB 4: EXPORT & CERN ROOT                                       -->
+        <!-- =============================================================== -->
+        <div id="tab-export" class="tab-pane">
+          <div class="card">
+            <div class="card-header">
+              <h3>Tabular Data Export</h3>
+            </div>
+            <p class="export-desc">Download all currently configured Regions, Pairwise Differences, and Pinned Pixel comparisons across all selected specific charges as a clean CSV file.</p>
+            <div class="export-actions">
+              <button class="btn btn-primary" id="btnExportCsv">Download Comparison CSV</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>High-Resolution Publication PNG Snapshots (2× DPI)</h3>
+            </div>
+            <div class="png-grid">
+              <button class="btn btn-ghost btn-sm" data-save-chart="chipMapCanvas">2D Chip Master Map</button>
+              <button class="btn btn-ghost btn-sm" data-save-chart="chartRegionCurves">Mean ToT vs Charge</button>
+              <button class="btn btn-ghost btn-sm" data-save-chart="chartRegionHist">Region ToT Distributions</button>
+              <button class="btn btn-ghost btn-sm" data-save-chart="chartRegionDelta">Δ&lt;ToT&gt; Difference Curve</button>
+              <button class="btn btn-ghost btn-sm" data-save-chart="chartPixelTraces">Pixel vs Region Traces</button>
+              <button class="btn btn-ghost btn-sm" data-save-chart="chartRowProfile">Row Average Profile</button>
+              <button class="btn btn-ghost btn-sm" data-save-chart="chartColProfile">Column Average Profile</button>
+              <button class="btn btn-ghost btn-sm" data-save-chart="chartMultiChargeHist">Multi-Charge ToT Dists</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>Native CERN ROOT C++ Macro (<code>.C</code> · Strictly Zero Fits)</h3>
+              <div class="chart-controls">
+                <button class="btn btn-ghost btn-xs" id="btnRefreshMacro">Refresh</button>
+                <button class="btn btn-ghost btn-xs" id="btnCopyMacro">Copy</button>
+                <button class="btn btn-primary btn-xs" id="btnDownloadMacro">Download .C</button>
+              </div>
+            </div>
+            <p class="export-desc">Reproduces the current Masterboard state (selected charges, ZOH/Raw mode, all regions, and pinned pixels) directly inside CERN ROOT with zero parametric fit functions.</p>
+            <div class="macro-filename" id="macroFilename">itk_masterboard.C</div>
+            <pre class="code-preview"><code id="rootMacroCode">// Load a .root file and click Refresh to generate the CERN ROOT macro.</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>
