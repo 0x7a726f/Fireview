@@ -794,11 +794,11 @@ void compute_slice_stats(
             const bool is_pos = (v > 0.0f);
             if (is_pos) {
                 ++active_count;
-            } else if (v == 0.0f) {
+            } else {
                 ++zero_count;
             }
 
-            if (include_zero || is_pos) {
+            if ((include_zero && v >= 0.0f) || is_pos) {
                 scratch.push_back(v);
                 const double dv = static_cast<double>(v);
                 sum += dv;
@@ -1767,7 +1767,8 @@ std::string ITKDataset::generate_root_macro(
     const std::vector<int>& charge_indices,
     const std::vector<RegionDef>& regions,
     const std::vector<PixelPin>& pixels,
-    DataMode mode) const {
+    DataMode mode,
+    bool include_zero) const {
 
     std::ostringstream oss;
     const std::string escaped_file = escape_for_root_macro_arg(
@@ -1807,7 +1808,8 @@ std::string ITKDataset::generate_root_macro(
     oss << "    const int N_COLS = " << info_.n_cols << ";\n";
     oss << "    const int N_ROWS = " << info_.n_rows << ";\n";
     oss << "    const int TOTAL_PIXELS = N_COLS * N_ROWS;\n";
-    oss << "    const bool USE_ZOH = " << (use_zoh ? "true" : "false") << ";\n\n";
+    oss << "    const bool USE_ZOH = " << (use_zoh ? "true" : "false") << ";\n";
+    oss << "    const bool INCLUDE_ZERO = " << (include_zero ? "true" : "false") << ";\n\n";
 
     oss << "    std::vector<int> selChargeIdx = {";
     for (size_t i = 0; i < charge_indices.size(); ++i) {
@@ -1861,12 +1863,15 @@ std::string ITKDataset::generate_root_macro(
     oss << "            uCharges.push_back(kv.second);\n";
     oss << "    }\n";
     oss << "    const int nQ = (int)uCharges.size();\n";
-    oss << "    if (selChargeIdx.empty() && nQ > 0) selChargeIdx.push_back(nQ / 4);\n\n";
+    oss << "    std::vector<int> validSelQ;\n";
+    oss << "    for (int qi : selChargeIdx) {\n";
+    oss << "        if (qi >= 0 && qi < nQ) validSelQ.push_back(qi);\n";
+    oss << "    }\n";
+    oss << "    if (validSelQ.empty() && nQ > 0) validSelQ.push_back(nQ / 4);\n\n";
 
     oss << "    // Prepare 2D chip maps, 1D region histograms, and empirical accumulators\n";
     oss << "    std::vector<TH2F*> chipMaps;\n";
-    oss << "    for (int qi : selChargeIdx) {\n";
-    oss << "        if (qi < 0 || qi >= nQ) continue;\n";
+    oss << "    for (int qi : validSelQ) {\n";
     oss << "        TString hname = Form(\"h2_chip_q%d\", qi);\n";
     oss << "        TString htitle = Form(\"Chip ToT Map @ %.0f e-;Column;Row;ToT\", uCharges[qi]);\n";
     oss << "        chipMaps.push_back(new TH2F(hname, htitle, N_COLS, 0, N_COLS, N_ROWS, 0, N_ROWS));\n";
@@ -1878,8 +1883,7 @@ std::string ITKDataset::generate_root_macro(
     oss << "    std::vector<std::vector<int>> regCnt(nReg, std::vector<int>(nQ, 0));\n";
     oss << "    std::vector<std::vector<TH1F*>> regHists(nReg);\n";
     oss << "    for (size_t ri = 0; ri < nReg; ++ri) {\n";
-    oss << "        for (int qi : selChargeIdx) {\n";
-    oss << "            if (qi < 0 || qi >= nQ) continue;\n";
+    oss << "        for (int qi : validSelQ) {\n";
     oss << "            TString hn = Form(\"h1_r%zu_q%d\", ri, qi);\n";
     oss << "            TString ht = Form(\"%s ToT @ %.0f e-;ToT;Pixels\", regions[ri].name.c_str(), uCharges[qi]);\n";
     oss << "            regHists[ri].push_back(new TH1F(hn, ht, 160, 0.0, 16.0));\n";
@@ -1894,6 +1898,12 @@ std::string ITKDataset::generate_root_macro(
     oss << "    std::unique_ptr<TTreeReaderValue<Int_t>> pixIDVal;\n";
     oss << "    if (hasPixID) pixIDVal.reset(new TTreeReaderValue<Int_t>(r2, \"pixID\"));\n\n";
 
+    oss << "    auto findQIdx = [&](double q) -> int {\n";
+    oss << "        auto it = std::lower_bound(uCharges.begin(), uCharges.end(), q - 1e-3);\n";
+    oss << "        if (it != uCharges.end() && std::fabs(*it - q) <= 1e-3) return (int)(it - uCharges.begin());\n";
+    oss << "        if (it != uCharges.begin()) { --it; if (std::fabs(*it - q) <= 1e-3) return (int)(it - uCharges.begin()); }\n";
+    oss << "        return -1;\n";
+    oss << "    };\n";
     oss << "    long long entryIdx = 0;\n";
     oss << "    std::vector<double> pixCurve(nQ, std::nan(\"\"));\n";
     oss << "    while (r2.Next()) {\n";
@@ -1908,9 +1918,9 @@ std::string ITKDataset::generate_root_macro(
     oss << "        std::fill(pixCurve.begin(), pixCurve.end(), std::nan(\"\"));\n";
     oss << "        bool hasPos = false;\n";
     oss << "        for (size_t i = 0; i < len; ++i) {\n";
-    oss << "            auto it = std::lower_bound(uCharges.begin(), uCharges.end(), cv[i] - 1e-3);\n";
-    oss << "            if (it != uCharges.end() && std::fabs(*it - cv[i]) <= 1e-3) {\n";
-    oss << "                pixCurve[it - uCharges.begin()] = tv[i];\n";
+    oss << "            int qk = findQIdx(cv[i]);\n";
+    oss << "            if (qk >= 0) {\n";
+    oss << "                pixCurve[qk] = tv[i];\n";
     oss << "                if (tv[i] > 0.0) hasPos = true;\n";
     oss << "            }\n";
     oss << "        }\n";
@@ -1923,7 +1933,7 @@ std::string ITKDataset::generate_root_macro(
     oss << "        }\n\n";
 
     oss << "        for (size_t si = 0; si < chipMaps.size(); ++si) {\n";
-    oss << "            int qi = selChargeIdx[si];\n";
+    oss << "            int qi = validSelQ[si];\n";
     oss << "            if (std::isfinite(pixCurve[qi])) chipMaps[si]->SetBinContent(col + 1, row + 1, pixCurve[qi]);\n";
     oss << "        }\n";
     oss << "        for (size_t ri = 0; ri < nReg; ++ri) {\n";
@@ -1931,16 +1941,16 @@ std::string ITKDataset::generate_root_macro(
     oss << "            if (col < reg.c0 || col > reg.c1 || row < reg.r0 || row > reg.r1) continue;\n";
     oss << "            for (int k = 0; k < nQ; ++k) {\n";
     oss << "                double v = pixCurve[k];\n";
-    oss << "                if (std::isfinite(v) && v > 0.0) {\n";
+    oss << "                if (std::isfinite(v) && ((INCLUDE_ZERO && v >= 0.0) || v > 0.0)) {\n";
     oss << "                    regSum[ri][k] += v;\n";
     oss << "                    regSum2[ri][k] += v * v;\n";
     oss << "                    regCnt[ri][k] += 1;\n";
     oss << "                }\n";
     oss << "            }\n";
     oss << "            for (size_t si = 0; si < regHists[ri].size(); ++si) {\n";
-    oss << "                int qi = selChargeIdx[si];\n";
+    oss << "                int qi = validSelQ[si];\n";
     oss << "                double v = pixCurve[qi];\n";
-    oss << "                if (std::isfinite(v) && v > 0.0) regHists[ri][si]->Fill(v);\n";
+    oss << "                if (std::isfinite(v) && ((INCLUDE_ZERO && v >= 0.0) || v > 0.0)) regHists[ri][si]->Fill(v);\n";
     oss << "            }\n";
     oss << "        }\n";
     oss << "    }\n\n";
@@ -2013,17 +2023,7 @@ std::vector<std::string> ITKDataset::discover_root_files(const std::string& app_
         }
     }
 
-    auto rank_file = [](const std::string& p) -> int {
-        std::string b = to_lower_ascii(path_basename(p));
-        if (b == "pixel_calib_scc7_7tot_6000e_1500th.root") return 0;
-        if (b == "pixel_calib_scc46_7tot_6000e_1500th.root") return 1;
-        return 2;
-    };
-
     std::sort(found.begin(), found.end(), [&](const std::string& a, const std::string& b) {
-        int ra = rank_file(a);
-        int rb = rank_file(b);
-        if (ra != rb) return ra < rb;
         return to_lower_ascii(path_basename(a)) < to_lower_ascii(path_basename(b));
     });
 

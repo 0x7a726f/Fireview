@@ -438,6 +438,7 @@ int main(int argc, char** argv) {
 
     if (!CreateDeviceD3D(hwnd)) {
         CleanupDeviceD3D();
+        DestroyWindow(hwnd);
         UnregisterClassA(wc.lpszClassName, wc.hInstance);
         return 1;
     }

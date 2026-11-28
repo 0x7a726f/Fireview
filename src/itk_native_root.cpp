@@ -18,9 +18,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <limits>
 #include <map>
+#include <new>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -104,12 +106,19 @@ struct BasketDesc {
     uint32_t last = 0;
 };
 
+constexpr size_t kMaxDecompressedBasketBytes = 256u * 1024u * 1024u;
+constexpr size_t kMaxTotalBranchEntries = 4000000u;
+
 bool decompress_root_payload(const uint8_t* src,
                              size_t src_len,
                              size_t expected_objlen,
                              std::vector<uint8_t>& out,
                              std::string& err_msg) {
     out.clear();
+    if (expected_objlen > kMaxDecompressedBasketBytes) {
+        err_msg = "Corrupt ROOT TBasket: decompressed size exceeds safety limit (256 MiB).";
+        return false;
+    }
     if (src_len == expected_objlen) {
         out.assign(src, src + src_len);
         return true;
@@ -137,6 +146,10 @@ bool decompress_root_payload(const uint8_t* src,
 
         if (in_pos + chunk_src > src_len) {
             err_msg = "Corrupt ROOT compressed chunk size exceeds TBasket payload.";
+            return false;
+        }
+        if (chunk_dst > kMaxDecompressedBasketBytes || out_pos + chunk_dst > kMaxDecompressedBasketBytes) {
+            err_msg = "Corrupt ROOT TBasket: expanded chunk exceeds safety limit (256 MiB).";
             return false;
         }
         if (out_pos + chunk_dst > expected_objlen) {
@@ -180,10 +193,16 @@ bool decode_vector_branch_baskets(const uint8_t* file_data,
     out_values.clear();
 
     size_t total_entries = 0;
-    for (const auto& b : baskets) total_entries += b.nevbuf;
+    for (const auto& b : baskets) {
+        if (b.nevbuf > kMaxTotalBranchEntries || total_entries + b.nevbuf > kMaxTotalBranchEntries) {
+            err_msg = "Corrupt ROOT TBasket: branch entry count exceeds safety limit.";
+            return false;
+        }
+        total_entries += b.nevbuf;
+    }
     out_offsets.reserve(total_entries + 1);
     out_offsets.push_back(0u);
-    out_values.reserve(total_entries * 51);
+    out_values.reserve((std::min)(total_entries * 51u, static_cast<size_t>(16u * 1024u * 1024u)));
 
     std::vector<uint8_t> raw;
     for (size_t bi = 0; bi < baskets.size(); ++bi) {
@@ -298,7 +317,13 @@ bool decode_int32_branch_baskets(const uint8_t* file_data,
                                  std::string& err_msg) {
     out_ids.clear();
     size_t total_entries = 0;
-    for (const auto& b : baskets) total_entries += b.nevbuf;
+    for (const auto& b : baskets) {
+        if (b.nevbuf > kMaxTotalBranchEntries || total_entries + b.nevbuf > kMaxTotalBranchEntries) {
+            err_msg = "Corrupt ROOT pixID TBasket: entry count exceeds safety limit.";
+            return false;
+        }
+        total_entries += b.nevbuf;
+    }
     out_ids.reserve(total_entries);
 
     std::vector<uint8_t> raw;
@@ -357,6 +382,7 @@ bool extract_root_builtin(const std::string& root_path,
                           const std::string& out_bin_path,
                           std::string& err_msg) {
     err_msg.clear();
+    try {
 
     std::ifstream ifs(root_path, std::ios::binary | std::ios::ate);
     if (!ifs) {
@@ -392,7 +418,11 @@ bool extract_root_builtin(const std::string& root_path,
         err_msg = "Corrupt ROOT header (invalid fBEGIN offset).";
         return false;
     }
-    const size_t scan_end = (std::min)(file_size, static_cast<size_t>(f_end));
+    if (f_end < static_cast<uint64_t>(f_begin) || f_end > static_cast<uint64_t>(file_size)) {
+        err_msg = "Truncated or corrupt ROOT file (fEND exceeds file size).";
+        return false;
+    }
+    const size_t scan_end = static_cast<size_t>(f_end);
 
     std::vector<BasketDesc> charges_baskets;
     std::vector<BasketDesc> tots_baskets;
@@ -403,14 +433,20 @@ bool extract_root_builtin(const std::string& root_path,
         const int32_t nbytes_signed = read_be_i32(file_data.data() + pos);
         if (nbytes_signed < 0) {
             const size_t skip = static_cast<size_t>(-static_cast<int64_t>(nbytes_signed));
-            if (skip == 0 || pos + skip > scan_end) break;
+            if (skip == 0 || pos + skip > scan_end) {
+                err_msg = "Truncated or corrupt ROOT file (free gap extends past fEND).";
+                return false;
+            }
             pos += skip;
             continue;
         }
         if (nbytes_signed == 0) break;
 
         const uint32_t nbytes = static_cast<uint32_t>(nbytes_signed);
-        if (pos + nbytes > file_size) break;
+        if (nbytes < 26u || pos + nbytes > file_size) {
+            err_msg = "Truncated or corrupt ROOT file (record extends past EOF).";
+            return false;
+        }
 
         const int16_t kver = read_be_i16(file_data.data() + pos + 4);
         const uint32_t objlen = read_be32(file_data.data() + pos + 6);
@@ -463,7 +499,11 @@ bool extract_root_builtin(const std::string& root_path,
         return false;
     }
 
-    const size_t n_entries = (std::min)(q_offs.size() - 1, t_offs.size() - 1);
+    if (q_offs.size() != t_offs.size()) {
+        err_msg = "Corrupt ROOT CalibrationTree: mismatched entry counts between 'charges' and 'tots' branches.";
+        return false;
+    }
+    const size_t n_entries = q_offs.size() - 1;
     if (n_entries == 0) {
         err_msg = "ROOT CalibrationTree contains zero entries.";
         return false;
@@ -472,6 +512,10 @@ bool extract_root_builtin(const std::string& root_path,
     std::vector<int32_t> pix_ids;
     if (!pixid_baskets.empty()) {
         if (!decode_int32_branch_baskets(file_data.data(), file_size, pixid_baskets, pix_ids, err_msg)) {
+            return false;
+        }
+        if (pix_ids.size() != n_entries) {
+            err_msg = "Corrupt ROOT CalibrationTree: 'pixID' entry count does not match 'charges'/'tots'.";
             return false;
         }
     }
@@ -629,6 +673,13 @@ bool extract_root_builtin(const std::string& root_path,
     }
 
     return true;
+    } catch (const std::bad_alloc&) {
+        err_msg = "Out of memory while parsing corrupt or oversized ROOT file.";
+        return false;
+    } catch (const std::exception& ex) {
+        err_msg = std::string("Unexpected error while parsing ROOT file: ") + ex.what();
+        return false;
+    }
 }
 
 } // namespace itk

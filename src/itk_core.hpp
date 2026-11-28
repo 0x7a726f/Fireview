@@ -54,7 +54,7 @@ struct ChargeStatPoint {
 struct DetailedChargeStats {
     ChargeStatPoint summary;
     std::vector<int> hist_counts;      // size HIST_BINS (160)
-    std::vector<double> hist_density;  // size HIST_BINS (160), per 0.1 ToT
+    std::vector<double> hist_density;  // size HIST_BINS (160), probability density [1 / BC] (integral = 1 with dx = 0.1)
     std::vector<double> row_means;     // size (row_max - row_min + 1), NaN if empty
     std::vector<double> col_means;     // size (col_max - col_min + 1), NaN if empty
 };
@@ -203,7 +203,8 @@ public:
         const std::vector<int>& charge_indices,
         const std::vector<RegionDef>& regions,
         const std::vector<PixelPin>& pixels,
-        DataMode mode) const;
+        DataMode mode,
+        bool include_zero = false) const;
 
     // Utility: discover nearby .root / .itkbin files
     static std::vector<std::string> discover_root_files(const std::string& app_dir);

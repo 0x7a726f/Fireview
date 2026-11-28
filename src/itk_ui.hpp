@@ -141,7 +141,7 @@ private:
     MapLayer map_layer_ = MapLayer::ToT;
     MapTool map_tool_ = MapTool::DrawRegion;
     ColormapId colormap_ = ColormapId::Viridis;
-    bool swap_axes_ = false;          // false => X=Row[0..383], Y=Col[0..399] (8th Analysis default)
+    bool swap_axes_ = false;          // false => X=Row[0..383], Y=Col[0..399]
     bool fixed_scale_ = true;         // true => 0..15 BC fixed scale for ToT layer
     bool show_dead_overlay_ = false;  // Overlay always-dead markers on ToT / LeastCharge layers
     bool show_dead_labels_ = false;   // Coordinate callouts for dead pixels (auto ON when N <= 40)

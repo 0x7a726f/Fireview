@@ -101,11 +101,11 @@ std::string to_lower_copy(const std::string& s) {
 
 bool is_finite_f(float v) { return std::isfinite(v); }
 
-// Histogram X-axis bin edges (0.0, 0.1, ..., 15.9 BC)
+// Histogram X-axis bin edges (0.0, 0.1, ..., 16.0 BC -> HIST_BINS + 1 points so final bin has full 0.1 BC width)
 const std::vector<double>& hist_bin_edges() {
     static std::vector<double> xs = []() {
-        std::vector<double> v(HIST_BINS);
-        for (int i = 0; i < HIST_BINS; ++i) {
+        std::vector<double> v(HIST_BINS + 1);
+        for (int i = 0; i <= HIST_BINS; ++i) {
             v[i] = HIST_MIN + i * HIST_WIDTH;
         }
         return v;
@@ -163,28 +163,10 @@ void MasterboardApp::init(const std::string& app_dir,
 
     discovered_files_ = ITKDataset::discover_root_files(app_dir_);
 
-    // Choose initial file: CLI arg > Scc7 default > first discovered file
+    // Choose initial file: CLI arg > first discovered file
     std::string to_load = initial_file;
     if (to_load.empty() && !discovered_files_.empty()) {
-        for (const auto& f : discovered_files_) {
-            std::string low = to_lower_copy(basename_only(f));
-            if (low.find("scc7") != std::string::npos && low.rfind(".root") != std::string::npos) {
-                to_load = f;
-                break;
-            }
-        }
-        if (to_load.empty()) {
-            for (const auto& f : discovered_files_) {
-                std::string low = to_lower_copy(basename_only(f));
-                if (low.find("scc7") != std::string::npos) {
-                    to_load = f;
-                    break;
-                }
-            }
-        }
-        if (to_load.empty()) {
-            to_load = discovered_files_.front();
-        }
+        to_load = discovered_files_.front();
     }
 
     if (!to_load.empty()) {
@@ -589,9 +571,24 @@ void MasterboardApp::add_region(const std::string& name, int c0, int c1, int r0,
 
 void MasterboardApp::remove_region_by_index(int idx) {
     if (idx < 0 || idx >= static_cast<int>(regions_.size())) return;
+    const bool was_visible = regions_[idx].visible;
+    int vis_slot = 0;
+    for (int i = 0; i < idx; ++i) {
+        if (regions_[i].visible) ++vis_slot;
+    }
     std::string removed_name = regions_[idx].name;
     int removed_id = regions_[idx].id;
     regions_.erase(regions_.begin() + idx);
+    if (was_visible) {
+        if (multi_q_target_region_ == vis_slot) multi_q_target_region_ = -1;
+        else if (multi_q_target_region_ > vis_slot) --multi_q_target_region_;
+
+        if (diff_reg_a_ == vis_slot) diff_reg_a_ = 0;
+        else if (diff_reg_a_ > vis_slot) --diff_reg_a_;
+
+        if (diff_reg_b_ == vis_slot) diff_reg_b_ = (diff_reg_a_ == 0) ? 1 : 0;
+        else if (diff_reg_b_ > vis_slot) --diff_reg_b_;
+    }
     if (selected_region_id_ == removed_id) {
         selected_region_id_ = regions_.empty() ? -1 : regions_.back().id;
     }
@@ -725,7 +722,7 @@ void MasterboardApp::export_root_macro() {
     if (!dataset_.is_loaded() || !hooks_.save_file_dialog) return;
     if (dirty_macro_) {
         root_macro_preview_ = dataset_.generate_root_macro(
-            cached_eff_charges_, visible_regions(), pinned_pixels_, data_mode_);
+            cached_eff_charges_, visible_regions(), pinned_pixels_, data_mode_, include_zero_);
         dirty_macro_ = false;
     }
     std::string out_path = hooks_.save_file_dialog("analyze_itk_empirical.C", "CERN ROOT Macro (*.C)", "C");
@@ -2586,7 +2583,9 @@ void MasterboardApp::render_tab_regions_compare() {
                 }
 
                 ImGui::TableNextColumn();
-                ImGui::ColorEdit4("##clr", reg.color, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoLabel);
+                if (ImGui::ColorEdit4("##clr", reg.color, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoLabel)) {
+                    mark_regions_dirty();
+                }
 
                 ImGui::TableNextColumn();
                 char name_buf[64];
@@ -2747,7 +2746,7 @@ void MasterboardApp::render_tab_regions_compare() {
     }
 
     // ---- ImPlot 2: Overlaid 0.1-BC ToT Distribution at Current Charge ----
-    ImGui::Checkbox("Probability Density (per 0.1 BC)", &hist_as_density_);
+    ImGui::Checkbox("Probability Density [1 / BC]", &hist_as_density_);
     ImGui::SameLine();
     ImGui::TextDisabled("Q = %s", format_charge(info.charges[charge_idx_]).c_str());
 
@@ -2779,11 +2778,15 @@ void MasterboardApp::render_tab_regions_compare() {
                 hspec.Flags = ImPlotStairsFlags_Shaded;
                 std::string hid = rr.region.name + "##hist" + std::to_string(rr.region.id);
                 if (hist_as_density_ && static_cast<int>(dcs.hist_density.size()) == HIST_BINS) {
-                    ImPlot::PlotStairs(hid.c_str(), xs.data(), dcs.hist_density.data(), HIST_BINS, hspec);
+                    std::vector<double> vals(HIST_BINS + 1);
+                    std::copy(dcs.hist_density.begin(), dcs.hist_density.end(), vals.begin());
+                    vals[HIST_BINS] = dcs.hist_density.back();
+                    ImPlot::PlotStairs(hid.c_str(), xs.data(), vals.data(), HIST_BINS + 1, hspec);
                 } else if (static_cast<int>(dcs.hist_counts.size()) == HIST_BINS) {
-                    std::vector<double> cnts(HIST_BINS);
+                    std::vector<double> cnts(HIST_BINS + 1);
                     for (int b = 0; b < HIST_BINS; ++b) cnts[b] = static_cast<double>(dcs.hist_counts[b]);
-                    ImPlot::PlotStairs(hid.c_str(), xs.data(), cnts.data(), HIST_BINS, hspec);
+                    cnts[HIST_BINS] = cnts[HIST_BINS - 1];
+                    ImPlot::PlotStairs(hid.c_str(), xs.data(), cnts.data(), HIST_BINS + 1, hspec);
                 }
             }
         }
@@ -3637,11 +3640,15 @@ void MasterboardApp::render_tab_profiles() {
             hspec.Flags = ImPlotStairsFlags_Shaded;
             std::string lbl = format_charge(dcs.summary.charge) + "##mqh" + std::to_string(k);
             if (hist_as_density_ && static_cast<int>(dcs.hist_density.size()) == HIST_BINS) {
-                ImPlot::PlotStairs(lbl.c_str(), xs.data(), dcs.hist_density.data(), HIST_BINS, hspec);
+                std::vector<double> vals(HIST_BINS + 1);
+                std::copy(dcs.hist_density.begin(), dcs.hist_density.end(), vals.begin());
+                vals[HIST_BINS] = dcs.hist_density.back();
+                ImPlot::PlotStairs(lbl.c_str(), xs.data(), vals.data(), HIST_BINS + 1, hspec);
             } else if (static_cast<int>(dcs.hist_counts.size()) == HIST_BINS) {
-                std::vector<double> cnts(HIST_BINS);
+                std::vector<double> cnts(HIST_BINS + 1);
                 for (int b = 0; b < HIST_BINS; ++b) cnts[b] = static_cast<double>(dcs.hist_counts[b]);
-                ImPlot::PlotStairs(lbl.c_str(), xs.data(), cnts.data(), HIST_BINS, hspec);
+                cnts[HIST_BINS] = cnts[HIST_BINS - 1];
+                ImPlot::PlotStairs(lbl.c_str(), xs.data(), cnts.data(), HIST_BINS + 1, hspec);
             }
         }
         ImPlot::EndPlot();
@@ -3658,7 +3665,7 @@ PubExportContext MasterboardApp::build_pub_export_context() const {
     ctx.data_mode = data_mode_;
     ctx.include_zero = include_zero_;
     ctx.colormap = colormap_;
-    ctx.swap_axes = swap_axes_;
+    ctx.swap_axes = !swap_axes_;
     ctx.fixed_scale = fixed_scale_;
     ctx.visible_regions = visible_regions();
     ctx.pinned_pixels = pinned_pixels_;
@@ -3784,7 +3791,7 @@ void MasterboardApp::render_tab_publication_export() {
     }
     draw_help_tooltip("Select all three 2D spatial chip maps (ToT, Least Charge, Always-Dead).");
     ImGui::SameLine(0.0f, 4.0f);
-    if (ImGui::SmallButton("7th/8th Set")) {
+    if (ImGui::SmallButton("Diagnostic Set")) {
         set_all_diagrams(false);
         pub_cfg_.selected[static_cast<int>(PubDiagramId::ChipToTMap)] = true;
         pub_cfg_.selected[static_cast<int>(PubDiagramId::LeastChargeMap)] = true;
@@ -3794,7 +3801,7 @@ void MasterboardApp::render_tab_publication_export() {
         pub_cfg_.selected[static_cast<int>(PubDiagramId::ColAverageProfile)] = true;
         pub_cfg_.selected[static_cast<int>(PubDiagramId::DeadSpatialProfiles)] = true;
     }
-    draw_help_tooltip("Classic 7th/8th Analysis diagnostic suite (2D maps, 1D profiles, multi-Q distributions, dead spatial profiles).");
+    draw_help_tooltip("Full diagnostic figure set (2D maps, 1D profiles, multi-charge distributions, and dead-pixel profiles).");
     ImGui::SameLine(0.0f, 4.0f);
     if (ImGui::SmallButton("Bifurcation Set")) {
         set_all_diagrams(false);
@@ -4159,7 +4166,7 @@ void MasterboardApp::render_tab_publication_export() {
 void MasterboardApp::render_tab_export_root() {
     if (dirty_macro_) {
         root_macro_preview_ = dataset_.generate_root_macro(
-            cached_eff_charges_, visible_regions(), pinned_pixels_, data_mode_);
+            cached_eff_charges_, visible_regions(), pinned_pixels_, data_mode_, include_zero_);
         dirty_macro_ = false;
     }
 

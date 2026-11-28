@@ -34,15 +34,15 @@ struct PubDiagramMeta {
 inline const PubDiagramMeta& get_pub_diagram_meta(PubDiagramId id) {
     static const PubDiagramMeta kMeta[static_cast<int>(PubDiagramId::COUNT)] = {
         {PubDiagramId::ChipToTMap,          "2D Whole-Chip ToT Map @ Selected Q",     "01_chip_tot_map",          "2D Maps",     "400x384 spatial ToT heatmap at the selected injected charge with colorbar and optional overlays."},
-        {PubDiagramId::LeastChargeMap,      "2D Least Charge (ToT > 0) Turn-On Map",  "02_least_charge_map",      "2D Maps",     "Minimum injected charge yielding ToT > 0 across all 153,600 pixels (7th/8th Analysis)."},
+        {PubDiagramId::LeastChargeMap,      "2D Least Charge (ToT > 0) Turn-On Map",  "02_least_charge_map",      "2D Maps",     "Minimum injected charge yielding ToT > 0 across all 153,600 pixels."},
         {PubDiagramId::AlwaysDeadMap,       "2D Always-Dead Pixels Map (ToT = 0)",    "03_always_dead_map",       "2D Maps",     "Locations of permanently dead pixels (ToT = 0 across all pulses) with coordinate labels when N <= 40."},
         {PubDiagramId::MeanToTvsCharge,     "Mean ToT vs Injected Charge (Regions)",  "04_mean_tot_vs_charge",    "Regions",     "Empirical Mean ToT across all charges for visible regions with +/-1 sigma error bars (no fits)."},
         {PubDiagramId::DeltaToTvsCharge,    "Delta <ToT> Difference (Region B - A)",  "05_delta_tot_vs_charge",   "Regions",     "Empirical section difference Delta<ToT> = Mean(B) - Mean(A) vs charge with unobstructed legend."},
         {PubDiagramId::RegionToTDist,       "ToT Distributions (0.1 BC) - Regions",   "06_region_tot_dist",       "Histograms",  "Overlaid 0.1-BC step histograms comparing visible regions at the selected charge."},
-        {PubDiagramId::MultiChargeToTDist,  "Multi-Charge ToT Distributions (0.1 BC)","07_multicharge_tot_dist",  "Histograms",  "Overlaid 0.1-BC ToT distributions across selected specific charges (Plot 6 of 7th/8th Analysis)."},
+        {PubDiagramId::MultiChargeToTDist,  "Multi-Charge ToT Distributions (0.1 BC)","07_multicharge_tot_dist",  "Histograms",  "Overlaid 0.1-BC ToT distributions across selected specific charges."},
         {PubDiagramId::PixelVsRegionTraces, "Specific Pixel(s) vs Region Traces",     "08_pixel_vs_region",       "Pixels",      "Pinned pixel empirical ToT vs charge traces overlaid on visible region / chip averages (no fits)."},
-        {PubDiagramId::RowAverageProfile,   "1D Row Average Profile (384 Rows)",      "09_row_average_profile",   "Profiles",    "Row-averaged ToT across all 384 rows at the selected charge (Plot 2 of 7th/8th Analysis)."},
-        {PubDiagramId::ColAverageProfile,   "1D Column Average Profile (400 Cols)",   "10_col_average_profile",   "Profiles",    "Column-averaged ToT across all 400 columns at the selected charge (Plot 3 of 7th/8th Analysis)."},
+        {PubDiagramId::RowAverageProfile,   "1D Row Average Profile (384 Rows)",      "09_row_average_profile",   "Profiles",    "Row-averaged ToT across all 384 rows at the selected charge."},
+        {PubDiagramId::ColAverageProfile,   "1D Column Average Profile (400 Cols)",   "10_col_average_profile",   "Profiles",    "Column-averaged ToT across all 400 columns at the selected charge."},
         {PubDiagramId::DeadSpatialProfiles, "Always-Dead Pixels per Column & Row",    "11_dead_spatial_profiles", "Dead Pixels", "Two-panel spatial distribution of permanently dead pixels projected onto Columns and Rows."}
     };
     int idx = static_cast<int>(id);
@@ -84,7 +84,7 @@ struct PubExportContext {
     DataMode data_mode = DataMode::ZOH;
     bool include_zero = false;
     ColormapId colormap = ColormapId::Viridis;
-    bool swap_axes = false;
+    bool swap_axes = false;         // false => X=Col[0..399], Y=Row[0..383]; true => X=Row[0..383], Y=Col[0..399]
     bool fixed_scale = true;
     std::vector<RegionDef> visible_regions;
     std::vector<PixelPin> pinned_pixels;

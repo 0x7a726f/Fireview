@@ -1601,7 +1601,7 @@ void render_chip_tot_map(PubCanvas& cv, const ITKDataset& ds,
         double fmax = -(std::numeric_limits<double>::max)();
         for (int i = 0; i < info.total_pixels; ++i) {
             const float v = slice[i];
-            if (std::isfinite(v)) {
+            if (std::isfinite(v) && (ctx.include_zero || v > 0.0f)) {
                 if (v < fmin) fmin = v;
                 if (v > fmax) fmax = v;
             }
@@ -1623,7 +1623,7 @@ void render_chip_tot_map(PubCanvas& cv, const ITKDataset& ds,
             const size_t dst = (static_cast<size_t>(iy) * static_cast<size_t>(nx) + static_cast<size_t>(ix)) * 4u;
             const float v = slice ? slice[static_cast<size_t>(col) * static_cast<size_t>(info.n_rows) + static_cast<size_t>(row)]
                                   : std::numeric_limits<float>::quiet_NaN();
-            if (!std::isfinite(v)) {
+            if (!std::isfinite(v) || (!ctx.include_zero && v <= 0.0f)) {
                 rgba[dst + 0] = kColMissing.r;
                 rgba[dst + 1] = kColMissing.g;
                 rgba[dst + 2] = kColMissing.b;
@@ -2356,7 +2356,7 @@ void render_region_tot_dist(PubCanvas& cv, const ITKDataset& ds,
     const auto regs = get_effective_visible_regions(ds, ctx);
     const auto bundle = ds.compare_regions(regs, {qi}, ctx.data_mode, ctx.include_zero);
 
-    const int n_show_bins = 155; // 0.0 .. 15.5 BC
+    const int n_show_bins = HIST_BINS; // 0.0 .. 16.0 BC
     double ymax = 0.0;
     std::vector<std::vector<double>> series(bundle.regions.size());
     for (size_t ri = 0; ri < bundle.regions.size(); ++ri) {
@@ -2372,8 +2372,8 @@ void render_region_tot_dist(PubCanvas& cv, const ITKDataset& ds,
     if (ymax <= 0.0) ymax = 1.0;
 
     Layout1D lay = make_1d_layout(cv, cfg);
-    lay.frame.xmin = 0.0;
-    lay.frame.xmax = 15.5;
+    lay.frame.xmin = HIST_MIN;
+    lay.frame.xmax = HIST_MAX;
     lay.frame.ymin = 0.0;
     lay.frame.ymax = ymax * 1.18;
 
@@ -2382,7 +2382,7 @@ void render_region_tot_dist(PubCanvas& cv, const ITKDataset& ds,
                       cfg.stats_outside ? (lay.stats_x + lay.stats_w) : (lay.frame.x + lay.frame.w),
                       "ToT Distribution (0.1 BC)");
 
-    const TickSpec xt = compute_nice_ticks(0.0, 15.5, 8, false);
+    const TickSpec xt = compute_nice_ticks(HIST_MIN, HIST_MAX, 8, false);
     const TickSpec yt = compute_nice_ticks(0.0, lay.frame.ymax, 6, !cfg.hist_as_density);
     draw_axis_frame(cv, lay.frame, xt, yt, "ToT [25 ns BC]",
                     cfg.hist_as_density ? "Probability Density [1 / BC]" : "Pixels / 0.1 BC",
@@ -2443,7 +2443,7 @@ void render_multicharge_tot_dist(PubCanvas& cv, const ITKDataset& ds,
     const auto bundle = ds.compare_regions({target}, q_indices, ctx.data_mode, ctx.include_zero);
     const auto& at_q = bundle.regions[0].at_charges;
 
-    const int n_show_bins = 155;
+    const int n_show_bins = HIST_BINS;
     double ymax = 0.0;
     std::vector<std::vector<double>> series(at_q.size());
     for (size_t i = 0; i < at_q.size(); ++i) {
@@ -2458,8 +2458,8 @@ void render_multicharge_tot_dist(PubCanvas& cv, const ITKDataset& ds,
     if (ymax <= 0.0) ymax = 1.0;
 
     Layout1D lay = make_1d_layout(cv, cfg);
-    lay.frame.xmin = 0.0;
-    lay.frame.xmax = 15.5;
+    lay.frame.xmin = HIST_MIN;
+    lay.frame.xmax = HIST_MAX;
     lay.frame.ymin = 0.0;
     lay.frame.ymax = ymax * 1.18;
 
@@ -2468,7 +2468,7 @@ void render_multicharge_tot_dist(PubCanvas& cv, const ITKDataset& ds,
                       cfg.stats_outside ? (lay.stats_x + lay.stats_w) : (lay.frame.x + lay.frame.w),
                       "Multi-Charge ToT Distributions");
 
-    const TickSpec xt = compute_nice_ticks(0.0, 15.5, 8, false);
+    const TickSpec xt = compute_nice_ticks(HIST_MIN, HIST_MAX, 8, false);
     const TickSpec yt = compute_nice_ticks(0.0, lay.frame.ymax, 6, !cfg.hist_as_density);
     draw_axis_frame(cv, lay.frame, xt, yt, "ToT [25 ns BC]",
                     cfg.hist_as_density ? "Probability Density [1 / BC]" : "Pixels / 0.1 BC",
@@ -3156,8 +3156,22 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
     oss << "    const int N_ROWS = " << info.n_rows << ";\n";
     oss << "    const int TOTAL_PIXELS = N_COLS * N_ROWS;\n";
     oss << "    const int SEL_Q_IDX = " << qi << ";\n";
+    const int n_eff_reg = static_cast<int>(eff_regs.size());
+    const int diff_ia = (n_eff_reg > 0) ? std::clamp(ctx.diff_reg_a, 0, n_eff_reg - 1) : 0;
+    int diff_ib = (n_eff_reg > 1) ? std::clamp(ctx.diff_reg_b, 0, n_eff_reg - 1) : 0;
+    if (n_eff_reg > 1 && diff_ib == diff_ia) diff_ib = (diff_ia == 0) ? 1 : 0;
+    const RegionDef mq_target = (ctx.multi_q_target_region >= 0 &&
+                                 ctx.multi_q_target_region < static_cast<int>(ctx.visible_regions.size()))
+                                    ? ctx.visible_regions[static_cast<size_t>(ctx.multi_q_target_region)]
+                                    : make_whole_chip_region(info);
+
     oss << "    const bool USE_ZOH = " << (ctx.data_mode == DataMode::ZOH ? "true" : "false") << ";\n";
     oss << "    const bool INCLUDE_ZERO = " << (ctx.include_zero ? "true" : "false") << ";\n";
+    oss << "    const bool SWAP_AXES = " << (ctx.swap_axes ? "true" : "false") << ";\n";
+    oss << "    const int DIFF_A = " << diff_ia << ";\n";
+    oss << "    const int DIFF_B = " << diff_ib << ";\n";
+    oss << "    const int MQ_C0 = " << mq_target.col_min << ", MQ_C1 = " << mq_target.col_max
+        << ", MQ_R0 = " << mq_target.row_min << ", MQ_R1 = " << mq_target.row_max << ";\n";
     oss << "    const int W = " << cfg.width_px << ";\n";
     oss << "    const int H = " << cfg.height_px << ";\n\n";
 
@@ -3207,9 +3221,13 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
     oss << "    const int qIdx = std::max(0, std::min(SEL_Q_IDX, nQ - 1));\n\n";
 
     oss << "    // Allocate selected empirical accumulators\n";
-    oss << "    TH2D* h2ToT = new TH2D(\"h2_tot\", \";Column Index;Row Index;ToT [25 ns BC]\", N_COLS, 0, N_COLS, N_ROWS, 0, N_ROWS);\n";
-    oss << "    TH2D* h2LeastQ = new TH2D(\"h2_least_q\", \";Column Index;Row Index;Least Charge [e-]\", N_COLS, 0, N_COLS, N_ROWS, 0, N_ROWS);\n";
-    oss << "    TH2D* h2Dead = new TH2D(\"h2_dead\", \";Column Index;Row Index\", N_COLS, 0, N_COLS, N_ROWS, 0, N_ROWS);\n";
+    oss << "    const int NX = SWAP_AXES ? N_ROWS : N_COLS;\n";
+    oss << "    const int NY = SWAP_AXES ? N_COLS : N_ROWS;\n";
+    oss << "    const char* X_LBL = SWAP_AXES ? \"Row Index\" : \"Column Index\";\n";
+    oss << "    const char* Y_LBL = SWAP_AXES ? \"Column Index\" : \"Row Index\";\n";
+    oss << "    TH2D* h2ToT = new TH2D(\"h2_tot\", Form(\";%s;%s;ToT [25 ns BC]\", X_LBL, Y_LBL), NX, 0, NX, NY, 0, NY);\n";
+    oss << "    TH2D* h2LeastQ = new TH2D(\"h2_least_q\", Form(\";%s;%s;Least Charge [e-]\", X_LBL, Y_LBL), NX, 0, NX, NY, 0, NY);\n";
+    oss << "    TH2D* h2Dead = new TH2D(\"h2_dead\", Form(\";%s;%s\", X_LBL, Y_LBL), NX, 0, NX, NY, 0, NY);\n";
     oss << "    TH1D* hDeadCol = new TH1D(\"h_dead_col\", \";Column Index;Dead Pixels / Column\", N_COLS, 0, N_COLS);\n";
     oss << "    TH1D* hDeadRow = new TH1D(\"h_dead_row\", \";Row Index;Dead Pixels / Row\", N_ROWS, 0, N_ROWS);\n";
     oss << "    const size_t nReg = regions.size();\n";
@@ -3218,11 +3236,11 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
     oss << "    std::vector<std::vector<int>> regCnt(nReg, std::vector<int>(nQ, 0));\n";
     oss << "    std::vector<TH1D*> regHists(nReg, nullptr);\n";
     oss << "    for (size_t ri = 0; ri < nReg; ++ri) {\n";
-    oss << "        regHists[ri] = new TH1D(Form(\"h_reg_%zu\", ri), \";ToT [25 ns BC];Pixels / 0.1 BC\", 155, 0.0, 15.5);\n";
+    oss << "        regHists[ri] = new TH1D(Form(\"h_reg_%zu\", ri), \";ToT [25 ns BC];Pixels / 0.1 BC\", 160, 0.0, 16.0);\n";
     oss << "    }\n";
     oss << "    std::vector<TH1D*> multiHists(multiQ.size(), nullptr);\n";
     oss << "    for (size_t mi = 0; mi < multiQ.size(); ++mi) {\n";
-    oss << "        multiHists[mi] = new TH1D(Form(\"h_mq_%zu\", mi), \";ToT [25 ns BC];Pixels / 0.1 BC\", 155, 0.0, 15.5);\n";
+    oss << "        multiHists[mi] = new TH1D(Form(\"h_mq_%zu\", mi), \";ToT [25 ns BC];Pixels / 0.1 BC\", 160, 0.0, 16.0);\n";
     oss << "    }\n";
     oss << "    std::vector<double> rowSum(N_ROWS, 0.0), colSum(N_COLS, 0.0);\n";
     oss << "    std::vector<int> rowCnt(N_ROWS, 0), colCnt(N_COLS, 0);\n";
@@ -3235,6 +3253,12 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
     oss << "    TTreeReaderValue<std::vector<double>> tots(r2, \"tots\");\n";
     oss << "    std::unique_ptr<TTreeReaderValue<Int_t>> pixIDVal;\n";
     oss << "    if (hasPixID) pixIDVal.reset(new TTreeReaderValue<Int_t>(r2, \"pixID\"));\n";
+    oss << "    auto findQIdx = [&](double q) -> int {\n";
+    oss << "        auto it = std::lower_bound(uCharges.begin(), uCharges.end(), q - 1e-3);\n";
+    oss << "        if (it != uCharges.end() && std::fabs(*it - q) <= 1e-3) return (int)(it - uCharges.begin());\n";
+    oss << "        if (it != uCharges.begin()) { --it; if (std::fabs(*it - q) <= 1e-3) return (int)(it - uCharges.begin()); }\n";
+    oss << "        return -1;\n";
+    oss << "    };\n";
     oss << "    std::vector<double> pixCurve(nQ, std::nan(\"\"));\n";
     oss << "    long long entryIdx = 0;\n";
     oss << "    while (r2.Next()) {\n";
@@ -3243,6 +3267,8 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
     oss << "        if (pid < 0 || pid >= TOTAL_PIXELS) continue;\n";
     oss << "        const int col = (int)(pid / N_ROWS);\n";
     oss << "        const int row = (int)(pid % N_ROWS);\n";
+    oss << "        const int bx = (SWAP_AXES ? row : col) + 1;\n";
+    oss << "        const int by = (SWAP_AXES ? col : row) + 1;\n";
     oss << "        const auto& cv = *charges;\n";
     oss << "        const auto& tv = *tots;\n";
     oss << "        const size_t len = std::min(cv.size(), tv.size());\n";
@@ -3250,10 +3276,13 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
     oss << "        bool hasPos = false;\n";
     oss << "        double leastQ = std::nan(\"\");\n";
     oss << "        for (size_t i = 0; i < len; ++i) {\n";
-    oss << "            auto it = std::lower_bound(uCharges.begin(), uCharges.end(), cv[i] - 1e-3);\n";
-    oss << "            if (it != uCharges.end() && std::fabs(*it - cv[i]) <= 1e-3) {\n";
-    oss << "                pixCurve[it - uCharges.begin()] = tv[i];\n";
-    oss << "                if (!hasPos && tv[i] > 0.0) { hasPos = true; leastQ = cv[i]; }\n";
+    oss << "            int qk = findQIdx(cv[i]);\n";
+    oss << "            if (qk >= 0) {\n";
+    oss << "                pixCurve[qk] = tv[i];\n";
+    oss << "                if (tv[i] > 0.0) {\n";
+    oss << "                    if (!hasPos || cv[i] < leastQ) leastQ = cv[i];\n";
+    oss << "                    hasPos = true;\n";
+    oss << "                }\n";
     oss << "            }\n";
     oss << "        }\n";
     oss << "        if (USE_ZOH) {\n";
@@ -3264,35 +3293,37 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
     oss << "            }\n";
     oss << "        }\n";
     oss << "        if (!hasPos) {\n";
-    oss << "            h2Dead->SetBinContent(col + 1, row + 1, 1.0);\n";
+    oss << "            h2Dead->SetBinContent(bx, by, 1.0);\n";
     oss << "            hDeadCol->Fill(col);\n";
     oss << "            hDeadRow->Fill(row);\n";
     oss << "        } else {\n";
-    oss << "            h2LeastQ->SetBinContent(col + 1, row + 1, leastQ);\n";
+    oss << "            h2LeastQ->SetBinContent(bx, by, leastQ);\n";
     oss << "        }\n";
     oss << "        const double vSel = pixCurve[qIdx];\n";
     oss << "        if (std::isfinite(vSel)) {\n";
-    oss << "            h2ToT->SetBinContent(col + 1, row + 1, vSel);\n";
-    oss << "            if (INCLUDE_ZERO || vSel > 0.0) {\n";
+    oss << "            h2ToT->SetBinContent(bx, by, vSel);\n";
+    oss << "            if ((INCLUDE_ZERO && vSel >= 0.0) || vSel > 0.0) {\n";
     oss << "                rowSum[row] += vSel; rowCnt[row]++;\n";
     oss << "                colSum[col] += vSel; colCnt[col]++;\n";
     oss << "            }\n";
     oss << "        }\n";
-    oss << "        for (size_t mi = 0; mi < multiQ.size(); ++mi) {\n";
-    oss << "            int mq = multiQ[mi];\n";
-    oss << "            if (mq >= 0 && mq < nQ && std::isfinite(pixCurve[mq]) && (INCLUDE_ZERO || pixCurve[mq] > 0.0))\n";
-    oss << "                multiHists[mi]->Fill(pixCurve[mq]);\n";
+    oss << "        if (col >= MQ_C0 && col <= MQ_C1 && row >= MQ_R0 && row <= MQ_R1) {\n";
+    oss << "            for (size_t mi = 0; mi < multiQ.size(); ++mi) {\n";
+    oss << "                int mq = multiQ[mi];\n";
+    oss << "                if (mq >= 0 && mq < nQ && std::isfinite(pixCurve[mq]) && ((INCLUDE_ZERO && pixCurve[mq] >= 0.0) || pixCurve[mq] > 0.0))\n";
+    oss << "                    multiHists[mi]->Fill(pixCurve[mq]);\n";
+    oss << "            }\n";
     oss << "        }\n";
     oss << "        for (size_t ri = 0; ri < nReg; ++ri) {\n";
     oss << "            const auto& reg = regions[ri];\n";
     oss << "            if (col < reg.c0 || col > reg.c1 || row < reg.r0 || row > reg.r1) continue;\n";
     oss << "            for (int k = 0; k < nQ; ++k) {\n";
     oss << "                double v = pixCurve[k];\n";
-    oss << "                if (std::isfinite(v) && (INCLUDE_ZERO || v > 0.0)) {\n";
+    oss << "                if (std::isfinite(v) && ((INCLUDE_ZERO && v >= 0.0) || v > 0.0)) {\n";
     oss << "                    regSum[ri][k] += v; regSum2[ri][k] += v * v; regCnt[ri][k]++;\n";
     oss << "                }\n";
     oss << "            }\n";
-    oss << "            if (std::isfinite(vSel) && (INCLUDE_ZERO || vSel > 0.0)) regHists[ri]->Fill(vSel);\n";
+    oss << "            if (std::isfinite(vSel) && ((INCLUDE_ZERO && vSel >= 0.0) || vSel > 0.0)) regHists[ri]->Fill(vSel);\n";
     oss << "        }\n";
     oss << "        for (size_t pi = 0; pi < pinnedPixels.size(); ++pi) {\n";
     oss << "            if (pinnedPixels[pi].first == col && pinnedPixels[pi].second == row) pinZOH[pi] = pixCurve;\n";
@@ -3363,13 +3394,13 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
         oss << "        g->SetTitle(\";Injected Charge [e-];Delta <ToT> (B - A) [BC]\");\n";
         oss << "        g->SetLineColor(kRed+1); g->SetMarkerColor(kRed+1); g->SetMarkerStyle(20); g->SetLineWidth(2);\n";
         oss << "        int pt = 0;\n";
-        oss << "        for (int k = 0; k < nQ; ++k) if (regCnt[0][k] > 0 && regCnt[1][k] > 0) {\n";
-        oss << "            double d = (regSum[1][k] / regCnt[1][k]) - (regSum[0][k] / regCnt[0][k]);\n";
+        oss << "        for (int k = 0; k < nQ; ++k) if (regCnt[DIFF_A][k] > 0 && regCnt[DIFF_B][k] > 0) {\n";
+        oss << "            double d = (regSum[DIFF_B][k] / regCnt[DIFF_B][k]) - (regSum[DIFF_A][k] / regCnt[DIFF_A][k]);\n";
         oss << "            g->SetPoint(pt++, uCharges[k], d);\n";
         oss << "        }\n";
         oss << "        g->Draw(\"APL\");\n";
         oss << "        TLegend leg(0.55, 0.17, 0.84, 0.30);\n";
-        oss << "        leg.AddEntry(g, Form(\"%s - %s\", regions[1].name.c_str(), regions[0].name.c_str()), \"lp\");\n";
+        oss << "        leg.AddEntry(g, Form(\"%s - %s\", regions[DIFF_B].name.c_str(), regions[DIFF_A].name.c_str()), \"lp\");\n";
         oss << "        leg.Draw(); DrawAtlasHeader(\"" << sub_str << "\");\n";
         oss << "        c.SaveAs(\"05_delta_tot_vs_charge_root.pdf\");\n";
         oss << "    }\n";
