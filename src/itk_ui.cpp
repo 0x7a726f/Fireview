@@ -537,7 +537,7 @@ bool MasterboardApp::load_file(const std::string& path, bool force_rebuild) {
 
     const auto& info = dataset_.info();
     if (hooks_.set_window_title) {
-        hooks_.set_window_title(info.filename + " - ATLAS ITkPixV2 Calibration Workstation");
+        hooks_.set_window_title("Fireview - " + info.filename);
     }
 
     init_default_charges_and_regions();

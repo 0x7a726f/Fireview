@@ -9,7 +9,7 @@
 #endif
 
 #include "itk_native_root.hpp"
-#include "../engine/itk_bin_format.h"
+#include "itk_bin_format.h"
 #include "miniz.h"
 
 #include <algorithm>

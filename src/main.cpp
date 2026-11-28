@@ -410,8 +410,11 @@ int main(int argc, char** argv) {
     wc.style = CS_CLASSDC;
     wc.lpfnWndProc = WndProc;
     wc.hInstance = GetModuleHandleA(nullptr);
+    wc.hIcon = static_cast<HICON>(LoadImageA(wc.hInstance, MAKEINTRESOURCEA(101), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED));
+    wc.hIconSm = static_cast<HICON>(LoadImageA(wc.hInstance, MAKEINTRESOURCEA(101), IMAGE_ICON,
+                                               GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    wc.lpszClassName = "ATLAS_ITkPixV2_Masterboard_DX11";
+    wc.lpszClassName = "Fireview_ATLAS_ITkPixV2_DX11";
     RegisterClassExA(&wc);
 
     // Clamp initial window size cleanly to primary monitor work area
@@ -427,7 +430,7 @@ int main(int argc, char** argv) {
     HWND hwnd = CreateWindowExA(
         WS_EX_ACCEPTFILES,
         wc.lpszClassName,
-        "ATLAS ITkPixV2 Calibration Workstation",
+        "Fireview - ATLAS ITkPixV2 Calibration Masterboard",
         WS_OVERLAPPEDWINDOW,
         pos_x, pos_y, win_w, win_h,
         nullptr, nullptr, wc.hInstance, nullptr);
