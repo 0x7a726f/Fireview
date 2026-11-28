@@ -1,7 +1,9 @@
-# Build outputs
+# Build & Release outputs
 build/
+dist/
 engine/build/
 *.exe
+*.zip
 *.obj
 *.o
 *.pdb
