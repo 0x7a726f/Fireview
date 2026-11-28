@@ -209,6 +209,12 @@ private:
     int diff_reg_b_ = 1;
     int plot_reset_gen_ = 1;
     int applied_plot_gen_[4] = {0, 0, 0, 0};
+    int hist_scale_gen_ = 1;
+    int applied_hist_gen_[2] = {0, 0};
+    int diff_scale_gen_ = 1;
+    int applied_diff_gen_ = 0;
+    int last_hist_q_ = -1;
+    int last_prof_q_ = -1;
 
     // Pixel inspector & coordinate bar state
     std::vector<PixelPin> pinned_pixels_;

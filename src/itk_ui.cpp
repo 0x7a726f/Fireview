@@ -113,6 +113,74 @@ const std::vector<double>& hist_bin_edges() {
     return xs;
 }
 
+// Compute outlier-resistant Y-axis framing for continuous curves/profiles (initial/reset only; never locks user zoom)
+void compute_robust_y_range(const std::vector<double>& values,
+                            bool non_negative,
+                            double& out_lo,
+                            double& out_hi,
+                            double min_span = 0.20) {
+    std::vector<double> finite;
+    finite.reserve(values.size());
+    for (double v : values) {
+        if (std::isfinite(v)) finite.push_back(v);
+    }
+    if (finite.empty()) {
+        out_lo = non_negative ? 0.0 : -1.0;
+        out_hi = 1.0;
+        return;
+    }
+    std::sort(finite.begin(), finite.end());
+    const size_t n = finite.size();
+    const double vmin = finite.front();
+    const double vmax = finite.back();
+
+    double lo = vmin;
+    double hi = vmax;
+    if (n >= 12) {
+        const double p02 = finite[static_cast<size_t>(0.02 * static_cast<double>(n - 1))];
+        const double p98 = finite[static_cast<size_t>(0.98 * static_cast<double>(n - 1))];
+        const double rspan = p98 - p02;
+        if (rspan > 1e-9 && (vmax - vmin) > 2.5 * rspan) {
+            const double pad = (std::max)(0.25 * rspan, 0.5 * min_span);
+            lo = p02 - pad;
+            hi = p98 + pad;
+        } else {
+            const double span = (std::max)(vmax - vmin, min_span);
+            lo = vmin - 0.15 * span;
+            hi = vmax + 0.15 * span;
+        }
+    } else {
+        const double span = (std::max)(vmax - vmin, min_span);
+        lo = vmin - 0.18 * span;
+        hi = vmax + 0.18 * span;
+    }
+
+    if (non_negative && lo < 0.0) lo = 0.0;
+    if (hi <= lo) hi = lo + min_span;
+    out_lo = lo;
+    out_hi = hi;
+}
+
+// Compute outlier-resistant Y-axis upper bound for histograms/bar charts (initial/reset only; never locks user zoom)
+double compute_robust_hist_ymax(const std::vector<double>& values, double min_hi = 1.0) {
+    std::vector<double> pos;
+    pos.reserve(values.size());
+    for (double v : values) {
+        if (std::isfinite(v) && v > 0.0) pos.push_back(v);
+    }
+    if (pos.empty()) return min_hi;
+    std::sort(pos.begin(), pos.end());
+    const size_t n = pos.size();
+    const double vmax = pos.back();
+    if (n >= 10) {
+        const double p95 = pos[static_cast<size_t>(0.95 * static_cast<double>(n - 1))];
+        if (p95 > 0.0 && vmax > 3.0 * p95) {
+            return (std::max)(p95 * 1.65, min_hi);
+        }
+    }
+    return (std::max)(vmax * 1.18, min_hi);
+}
+
 void draw_help_tooltip(const char* desc) {
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
         ImGui::BeginTooltip();
@@ -524,6 +592,10 @@ bool MasterboardApp::load_file(const std::string& path, bool force_rebuild) {
 
     init_default_charges_and_regions();
     ++plot_reset_gen_;
+    ++hist_scale_gen_;
+    ++diff_scale_gen_;
+    last_hist_q_ = -1;
+    last_prof_q_ = -1;
 
     char buf[256];
     std::snprintf(buf, sizeof(buf), "Loaded %s (%d Q steps, %d always-dead px) in %.1f ms",
@@ -2746,7 +2818,12 @@ void MasterboardApp::render_tab_regions_compare() {
     }
 
     // ---- ImPlot 2: Overlaid 0.1-BC ToT Distribution at Current Charge ----
-    ImGui::Checkbox("Probability Density [1 / BC]", &hist_as_density_);
+    if (ImGui::Checkbox("Probability Density [1 / BC]", &hist_as_density_)) {
+        ++hist_scale_gen_;
+    }
+    draw_help_tooltip("Probability density integrates to 1.0 over ToT: sum(density * 0.1 BC) = 1.\n"
+                      "Because bin width is 0.1 BC, sharp peaks can exceed 1.0 (up to 10.0 [1/BC]).\n"
+                      "Uncheck to view raw pixel counts per 0.1 BC bin.");
     ImGui::SameLine();
     ImGui::TextDisabled("Q = %s", format_charge(info.charges[charge_idx_]).c_str());
 
@@ -2758,10 +2835,28 @@ void MasterboardApp::render_tab_regions_compare() {
         }
     }
 
+    const bool reset_hist0 = reset_tab0 || (applied_hist_gen_[0] != hist_scale_gen_) || (last_hist_q_ != charge_idx_);
+    const ImPlotCond hist0_y_cond = reset_hist0 ? ImPlotCond_Always : ImPlotCond_Once;
+    double hist0_ymax = hist_as_density_ ? 1.0 : 100.0;
+    if (reset_hist0 && cur_slot >= 0) {
+        std::vector<double> all_bins;
+        all_bins.reserve(cached_reg_bundle_.regions.size() * HIST_BINS);
+        for (const auto& rr : cached_reg_bundle_.regions) {
+            if (cur_slot >= static_cast<int>(rr.at_charges.size())) continue;
+            const auto& dcs = rr.at_charges[cur_slot];
+            if (hist_as_density_) {
+                all_bins.insert(all_bins.end(), dcs.hist_density.begin(), dcs.hist_density.end());
+            } else {
+                for (int c : dcs.hist_counts) all_bins.push_back(static_cast<double>(c));
+            }
+        }
+        hist0_ymax = compute_robust_hist_ymax(all_bins, hist_as_density_ ? 0.5 : 10.0);
+    }
+
     if (ImPlot::BeginPlot("ToT Distribution @ Active Charge (0.1 BC Bins)", ImVec2(-1.0f, 185.0f))) {
-        ImPlot::SetupAxes("ToT [BC]", hist_as_density_ ? "Density" : "Count",
-                          ImPlotAxisFlags_None, ImPlotAxisFlags_AutoFit);
+        ImPlot::SetupAxes("ToT [BC]", hist_as_density_ ? "Density [1/BC]" : "Count");
         ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, 16.0, plot_cond);
+        ImPlot::SetupAxisLimits(ImAxis_Y1, 0.0, hist0_ymax, hist0_y_cond);
         ImPlot::SetupLegend(ImPlotLocation_NorthEast, ImPlotLegendFlags_None);
 
         const auto& xs = hist_bin_edges();
@@ -2792,6 +2887,10 @@ void MasterboardApp::render_tab_regions_compare() {
         }
         ImPlot::EndPlot();
     }
+    if (reset_hist0) {
+        applied_hist_gen_[0] = hist_scale_gen_;
+        last_hist_q_ = charge_idx_;
+    }
 
     // ---- ImPlot 3: Pairwise Delta <ToT> Curve ----
     if (cached_reg_bundle_.regions.size() >= 2) {
@@ -2807,7 +2906,10 @@ void MasterboardApp::render_tab_regions_compare() {
         ImGui::SetNextItemWidth(140.0f);
         if (ImGui::BeginCombo("##DiffB", regs[diff_reg_b_].region.name.c_str())) {
             for (int i = 0; i < nr; ++i) {
-                if (ImGui::Selectable(regs[i].region.name.c_str(), i == diff_reg_b_)) diff_reg_b_ = i;
+                if (ImGui::Selectable(regs[i].region.name.c_str(), i == diff_reg_b_)) {
+                    diff_reg_b_ = i;
+                    ++diff_scale_gen_;
+                }
             }
             ImGui::EndCombo();
         }
@@ -2817,15 +2919,36 @@ void MasterboardApp::render_tab_regions_compare() {
         ImGui::SetNextItemWidth(140.0f);
         if (ImGui::BeginCombo("##DiffA", regs[diff_reg_a_].region.name.c_str())) {
             for (int i = 0; i < nr; ++i) {
-                if (ImGui::Selectable(regs[i].region.name.c_str(), i == diff_reg_a_)) diff_reg_a_ = i;
+                if (ImGui::Selectable(regs[i].region.name.c_str(), i == diff_reg_a_)) {
+                    diff_reg_a_ = i;
+                    ++diff_scale_gen_;
+                }
             }
             ImGui::EndCombo();
         }
 
+        const auto& ca = regs[diff_reg_a_].full_curve;
+        const auto& cb = regs[diff_reg_b_].full_curve;
+        int n = static_cast<int>((std::min)(ca.size(), cb.size()));
+        std::vector<double> xs(n), ds(n);
+        for (int i = 0; i < n; ++i) {
+            xs[i] = ca[i].charge;
+            ds[i] = (ca[i].has_value && cb[i].has_value)
+                        ? (cb[i].mean - ca[i].mean)
+                        : std::numeric_limits<double>::quiet_NaN();
+        }
+
+        const bool reset_diff = reset_tab0 || (applied_diff_gen_ != diff_scale_gen_);
+        const ImPlotCond diff_y_cond = reset_diff ? ImPlotCond_Always : ImPlotCond_Once;
+        double diff_ylo = -1.0, diff_yhi = 1.0;
+        if (reset_diff) {
+            compute_robust_y_range(ds, false, diff_ylo, diff_yhi, 0.25);
+        }
+
         if (ImPlot::BeginPlot("Delta Mean ToT (B - A)", ImVec2(-1.0f, 165.0f))) {
-            ImPlot::SetupAxes("Injected Charge [e-]", "Delta <ToT> [BC]",
-                              ImPlotAxisFlags_None, ImPlotAxisFlags_AutoFit);
+            ImPlot::SetupAxes("Injected Charge [e-]", "Delta <ToT> [BC]");
             ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, q_max_axis, plot_cond);
+            ImPlot::SetupAxisLimits(ImAxis_Y1, diff_ylo, diff_yhi, diff_y_cond);
             ImPlot::SetupLegend(ImPlotLocation_SouthEast, ImPlotLegendFlags_None);
 
             double zero_y = 0.0;
@@ -2842,16 +2965,6 @@ void MasterboardApp::render_tab_regions_compare() {
             vspec.Flags = ImPlotItemFlags_NoLegend | ImPlotItemFlags_NoFit;
             ImPlot::PlotInfLines("##CurQDiff", &cur_q, 1, vspec);
 
-            const auto& ca = regs[diff_reg_a_].full_curve;
-            const auto& cb = regs[diff_reg_b_].full_curve;
-            int n = static_cast<int>((std::min)(ca.size(), cb.size()));
-            std::vector<double> xs(n), ds(n);
-            for (int i = 0; i < n; ++i) {
-                xs[i] = ca[i].charge;
-                ds[i] = (ca[i].has_value && cb[i].has_value)
-                            ? (cb[i].mean - ca[i].mean)
-                            : std::numeric_limits<double>::quiet_NaN();
-            }
             ImPlotSpec dspec;
             dspec.LineColor = ImVec4(0.85f, 0.45f, 0.14f, 1.0f);
             dspec.LineWeight = 1.8f;
@@ -2861,6 +2974,9 @@ void MasterboardApp::render_tab_regions_compare() {
             std::string dtitle = regs[diff_reg_b_].region.name + " - " + regs[diff_reg_a_].region.name;
             ImPlot::PlotLine(dtitle.c_str(), xs.data(), ds.data(), n, dspec);
             ImPlot::EndPlot();
+        }
+        if (reset_diff) {
+            applied_diff_gen_ = diff_scale_gen_;
         }
     }
     if (reset_tab0) {
@@ -3378,13 +3494,18 @@ void MasterboardApp::render_tab_always_dead() {
     }
 
     // ---- Histogram 1: Dead Pixels per Column (0..399) ----
+    if (ImGui::SmallButton("Reset Scales##Tab2")) {
+        ++plot_reset_gen_;
+    }
     const bool reset_tab2 = (applied_plot_gen_[2] != plot_reset_gen_);
     const ImPlotCond plot_cond = reset_tab2 ? ImPlotCond_Always : ImPlotCond_Once;
+    const double dead_col_ymax = reset_tab2 ? compute_robust_hist_ymax(dead_per_col_, 2.0) : 2.0;
+    const double dead_row_ymax = reset_tab2 ? compute_robust_hist_ymax(dead_per_row_, 2.0) : 2.0;
 
     if (ImPlot::BeginPlot("Dead Pixels per Column (0-399)", ImVec2(-1.0f, 155.0f))) {
-        ImPlot::SetupAxes("Column Index", "Dead Count",
-                          ImPlotAxisFlags_None, ImPlotAxisFlags_AutoFit);
+        ImPlot::SetupAxes("Column Index", "Dead Count");
         ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, static_cast<double>(info.n_cols), plot_cond);
+        ImPlot::SetupAxisLimits(ImAxis_Y1, 0.0, dead_col_ymax, plot_cond);
 
         double ref_col = 250.0;
         ImPlotSpec rspec;
@@ -3406,9 +3527,9 @@ void MasterboardApp::render_tab_always_dead() {
 
     // ---- Histogram 2: Dead Pixels per Row (0..383) ----
     if (ImPlot::BeginPlot("Dead Pixels per Row (0-383)", ImVec2(-1.0f, 155.0f))) {
-        ImPlot::SetupAxes("Row Index", "Dead Count",
-                          ImPlotAxisFlags_None, ImPlotAxisFlags_AutoFit);
+        ImPlot::SetupAxes("Row Index", "Dead Count");
         ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, static_cast<double>(info.n_rows), plot_cond);
+        ImPlot::SetupAxisLimits(ImAxis_Y1, 0.0, dead_row_ymax, plot_cond);
 
         if (!dead_per_row_.empty()) {
             ImPlotSpec bspec;
@@ -3511,6 +3632,10 @@ void MasterboardApp::render_tab_profiles() {
     ImGui::Checkbox("Overlay Visible Regions on Row/Col Profiles", &overlay_regions_profiles_);
     ImGui::SameLine();
     ImGui::TextDisabled("Active Q: %s", format_charge(info.charges[charge_idx_]).c_str());
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Reset Scales##Tab3")) {
+        ++plot_reset_gen_;
+    }
 
     int cur_slot = -1;
     for (int k = 0; k < static_cast<int>(cached_reg_bundle_.charge_indices.size()); ++k) {
@@ -3522,12 +3647,32 @@ void MasterboardApp::render_tab_profiles() {
 
     const bool reset_tab3 = (applied_plot_gen_[3] != plot_reset_gen_);
     const ImPlotCond plot_cond = reset_tab3 ? ImPlotCond_Always : ImPlotCond_Once;
+    const bool reset_prof_y = reset_tab3 || (last_prof_q_ != charge_idx_);
+    const ImPlotCond prof_y_cond = reset_prof_y ? ImPlotCond_Always : ImPlotCond_Once;
+
+    double row_ylo = 0.0, row_yhi = 15.8;
+    double col_ylo = 0.0, col_yhi = 15.8;
+    if (reset_prof_y) {
+        std::vector<double> rvals = cached_chip_summary_.row_means;
+        std::vector<double> cvals = cached_chip_summary_.col_means;
+        if (overlay_regions_profiles_ && cur_slot >= 0) {
+            for (const auto& rr : cached_reg_bundle_.regions) {
+                if (cur_slot >= static_cast<int>(rr.at_charges.size())) continue;
+                const auto& rrm = rr.at_charges[cur_slot].row_means;
+                const auto& rcm = rr.at_charges[cur_slot].col_means;
+                rvals.insert(rvals.end(), rrm.begin(), rrm.end());
+                cvals.insert(cvals.end(), rcm.begin(), rcm.end());
+            }
+        }
+        compute_robust_y_range(rvals, true, row_ylo, row_yhi, 0.5);
+        compute_robust_y_range(cvals, true, col_ylo, col_yhi, 0.5);
+    }
 
     // ---- 1. Row Average Profile (384 Rows) ----
     if (ImPlot::BeginPlot("Row Average ToT Profile (384 Rows)", ImVec2(-1.0f, 195.0f))) {
-        ImPlot::SetupAxes("Row Index [0..383]", "Mean ToT [BC]",
-                          ImPlotAxisFlags_None, ImPlotAxisFlags_AutoFit);
+        ImPlot::SetupAxes("Row Index [0..383]", "Mean ToT [BC]");
         ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, static_cast<double>(info.n_rows - 1), plot_cond);
+        ImPlot::SetupAxisLimits(ImAxis_Y1, row_ylo, row_yhi, prof_y_cond);
         ImPlot::SetupLegend(ImPlotLocation_NorthEast, ImPlotLegendFlags_None);
 
         const auto& rm = cached_chip_summary_.row_means;
@@ -3558,9 +3703,9 @@ void MasterboardApp::render_tab_profiles() {
 
     // ---- 2. Column Average Profile (400 Columns + Col 250 Reference Marker) ----
     if (ImPlot::BeginPlot("Column Average ToT Profile (400 Columns)", ImVec2(-1.0f, 195.0f))) {
-        ImPlot::SetupAxes("Column Index [0..399]", "Mean ToT [BC]",
-                          ImPlotAxisFlags_None, ImPlotAxisFlags_AutoFit);
+        ImPlot::SetupAxes("Column Index [0..399]", "Mean ToT [BC]");
         ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, static_cast<double>(info.n_cols - 1), plot_cond);
+        ImPlot::SetupAxisLimits(ImAxis_Y1, col_ylo, col_yhi, prof_y_cond);
         ImPlot::SetupLegend(ImPlotLocation_NorthEast, ImPlotLegendFlags_None);
 
         double ref_col = 250.0;
@@ -3596,6 +3741,9 @@ void MasterboardApp::render_tab_profiles() {
         }
         ImPlot::EndPlot();
     }
+    if (reset_prof_y) {
+        last_prof_q_ = charge_idx_;
+    }
 
     // ---- 3. Multi-Charge ToT Distributions ----
     ImGui::AlignTextToFramePadding();
@@ -3608,25 +3756,45 @@ void MasterboardApp::render_tab_profiles() {
                                : cached_reg_bundle_.regions[multi_q_target_region_].region.name;
     ImGui::SetNextItemWidth(180.0f);
     if (ImGui::BeginCombo("##MultiQTgt", tgt_name.c_str())) {
-        if (ImGui::Selectable("Whole Chip", multi_q_target_region_ < 0)) multi_q_target_region_ = -1;
+        if (ImGui::Selectable("Whole Chip", multi_q_target_region_ < 0)) {
+            multi_q_target_region_ = -1;
+            ++hist_scale_gen_;
+        }
         for (int i = 0; i < nr; ++i) {
             if (ImGui::Selectable(cached_reg_bundle_.regions[i].region.name.c_str(),
                                   multi_q_target_region_ == i)) {
                 multi_q_target_region_ = i;
+                ++hist_scale_gen_;
             }
         }
         ImGui::EndCombo();
     }
 
+    const RegionResult& src = (multi_q_target_region_ < 0)
+                                  ? cached_whole_chip_
+                                  : cached_reg_bundle_.regions[multi_q_target_region_];
+    const bool reset_mq_y = reset_tab3 || (applied_hist_gen_[1] != hist_scale_gen_);
+    const ImPlotCond mq_y_cond = reset_mq_y ? ImPlotCond_Always : ImPlotCond_Once;
+    double mq_ymax = hist_as_density_ ? 1.0 : 100.0;
+    if (reset_mq_y) {
+        std::vector<double> mq_bins;
+        mq_bins.reserve(src.at_charges.size() * HIST_BINS);
+        for (const auto& dcs : src.at_charges) {
+            if (hist_as_density_) {
+                mq_bins.insert(mq_bins.end(), dcs.hist_density.begin(), dcs.hist_density.end());
+            } else {
+                for (int c : dcs.hist_counts) mq_bins.push_back(static_cast<double>(c));
+            }
+        }
+        mq_ymax = compute_robust_hist_ymax(mq_bins, hist_as_density_ ? 0.5 : 10.0);
+    }
+
     if (ImPlot::BeginPlot("Multi-Charge ToT Distributions (0.1 BC Bins)", ImVec2(-1.0f, 210.0f))) {
-        ImPlot::SetupAxes("ToT [BC]", hist_as_density_ ? "Density" : "Count",
-                          ImPlotAxisFlags_None, ImPlotAxisFlags_AutoFit);
+        ImPlot::SetupAxes("ToT [BC]", hist_as_density_ ? "Density [1/BC]" : "Count");
         ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, 16.0, plot_cond);
+        ImPlot::SetupAxisLimits(ImAxis_Y1, 0.0, mq_ymax, mq_y_cond);
         ImPlot::SetupLegend(ImPlotLocation_NorthEast, ImPlotLegendFlags_None);
 
-        const RegionResult& src = (multi_q_target_region_ < 0)
-                                      ? cached_whole_chip_
-                                      : cached_reg_bundle_.regions[multi_q_target_region_];
         const auto& xs = hist_bin_edges();
         for (int k = 0; k < static_cast<int>(src.at_charges.size()); ++k) {
             const auto& dcs = src.at_charges[k];
@@ -3652,6 +3820,9 @@ void MasterboardApp::render_tab_profiles() {
             }
         }
         ImPlot::EndPlot();
+    }
+    if (reset_mq_y) {
+        applied_hist_gen_[1] = hist_scale_gen_;
     }
     if (reset_tab3) {
         applied_plot_gen_[3] = plot_reset_gen_;

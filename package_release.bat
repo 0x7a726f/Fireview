@@ -1,7 +1,7 @@
 @echo off
 setlocal enabledelayedexpansion
 
-set "VERSION=v1.3.2"
+set "VERSION=v1.3.3"
 if not "%~1"=="" set "VERSION=%~1"
 
 set "APP_DIR=%~dp0"
