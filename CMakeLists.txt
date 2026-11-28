@@ -43,16 +43,24 @@ if(USE_CERN_ROOT)
 endif()
 
 # ============================================================================
-# Headless Verification CLI (ITK_VerifyCLI)
+# Headless Verification CLI (ITK_VerifyCLI) & Pure C++17 Unit Tests
 # ============================================================================
 add_executable(ITK_VerifyCLI
     src/itk_cli_verify.cpp
 )
 target_link_libraries(ITK_VerifyCLI PRIVATE itk_core)
+
+add_executable(ITK_TestCore
+    tests/verify_core.cpp
+)
+target_link_libraries(ITK_TestCore PRIVATE itk_core)
+
 if(MSVC)
     target_compile_options(ITK_VerifyCLI PRIVATE /O2 /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS)
+    target_compile_options(ITK_TestCore PRIVATE /O2 /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS)
 else()
     target_compile_options(ITK_VerifyCLI PRIVATE -O3 -Wall -Wextra)
+    target_compile_options(ITK_TestCore PRIVATE -O3 -Wall -Wextra)
 endif()
 
 # ============================================================================

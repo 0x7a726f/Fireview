@@ -154,10 +154,9 @@ public:
 
     // Loads a .root or .itkbin file.
     // Order:
-    //  1) Direct .itkbin mmap load if input is .itkbin or valid cache exists (~1 ms)
+    //  1) Direct .itkbin mmap load if input is .itkbin or valid cache exists (~0.4 ms)
     //  2) Native CERN ROOT in-process TFile/TTreeReader if compiled with USE_CERN_ROOT
-    //  3) External itk_root_extractor / root CLI macro if found on system
-    //  4) Optional tools/root_to_itkbin.py fallback if CERN ROOT is not installed on host
+    //  3) External engine/itk_root_extractor or `root` CLI macro if CERN ROOT is installed
     bool load(const std::string& path, bool force_rebuild, std::string& err_msg);
     void close();
 

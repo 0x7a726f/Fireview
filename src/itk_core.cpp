@@ -221,8 +221,7 @@ std::string get_exe_dir() {
 }
 
 bool is_app_root(const std::string& dir) {
-    return file_exists(path_join(path_join(dir, "tools"), "root_to_itkbin.py")) ||
-           dir_exists(path_join(dir, "engine"));
+    return dir_exists(path_join(dir, "engine")) || dir_exists(path_join(dir, "src"));
 }
 
 std::string detect_app_dir() {
@@ -1221,44 +1220,9 @@ bool ITKDataset::build_cache_for_root(const std::string& root_path, const std::s
         }
     }
 
-    // Tier 4: Automatic fallback calling tools/root_to_itkbin.py
-    {
-        std::string script_path = path_join(path_join(app_dir, "tools"), "root_to_itkbin.py");
-        if (file_exists(script_path)) {
-            std::vector<std::string> py_candidates;
-#ifdef _WIN32
-            py_candidates.push_back(path_join(path_join(path_join(path_dirname(app_dir), ".venv"), "Scripts"), "python.exe"));
-            py_candidates.push_back(path_join(path_join(path_join(app_dir, ".venv"), "Scripts"), "python.exe"));
-            py_candidates.push_back("python");
-            py_candidates.push_back("python3");
-#else
-            py_candidates.push_back(path_join(path_join(path_join(path_dirname(app_dir), ".venv"), "bin"), "python"));
-            py_candidates.push_back(path_join(path_join(path_join(app_dir, ".venv"), "bin"), "python"));
-            py_candidates.push_back("python3");
-            py_candidates.push_back("python");
-#endif
-            for (size_t i = 0; i < py_candidates.size(); ++i) {
-                std::string py_exe;
-                if (!find_executable_in_path(py_candidates[i], py_exe)) continue;
-                int code = -1;
-                std::string output;
-                std::vector<std::string> args;
-                args.push_back(script_path);
-                args.push_back(root_path);
-                args.push_back(bin_path);
-                if (run_subprocess(py_exe, args, code, output) &&
-                    code == 0 && validate_itkbin_file(bin_path, nullptr)) {
-                    engine_used = "root_cache_builder";
-                    return true;
-                }
-                failures << "[root_cache_builder:" << py_exe << "] exit=" << code << " " << output << "; ";
-            }
-        } else {
-            failures << "[root_cache_builder] missing tools/root_to_itkbin.py under " << app_dir << "; ";
-        }
-    }
-
-    err_msg = "Failed to build .itkbin cache for ROOT file '" + root_path + "'. Attempts: " + failures.str();
+    failures << "To extract an uncached .root file, compile with -DUSE_CERN_ROOT=ON, "
+                "install CERN ROOT (`root` in PATH), or open a pre-built .itkbin cache.";
+    err_msg = "Failed to build .itkbin cache for ROOT file '" + root_path + "'. " + failures.str();
     return false;
 }
 
