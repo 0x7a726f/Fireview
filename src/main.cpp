@@ -339,7 +339,7 @@ int main(int argc, char** argv) {
     HWND hwnd = CreateWindowExA(
         WS_EX_ACCEPTFILES,
         wc.lpszClassName,
-        "ATLAS ITkPixV2 Calibration Masterboard - Native C++17 / DirectX 11",
+        "ATLAS ITkPixV2 Calibration Workstation",
         WS_OVERLAPPEDWINDOW,
         pos_x, pos_y, win_w, win_h,
         nullptr, nullptr, wc.hInstance, nullptr);
@@ -364,19 +364,33 @@ int main(int argc, char** argv) {
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     io.IniFilename = nullptr; // Keep workspace clean without imgui.ini clutter
 
-    // Load crisp Segoe UI system font scaled cleanly for monitor DPI
+    // Dual typography: Segoe UI for controls + Consolas for tabular readouts and tables
     float dpi_scale = ImGui_ImplWin32_GetDpiScaleForHwnd(hwnd);
     if (dpi_scale < 0.75f || dpi_scale > 3.0f) dpi_scale = 1.0f;
-    float font_px = std::round(16.0f * dpi_scale);
+    float ui_font_px = std::round(15.0f * dpi_scale);
+    float mono_font_px = std::round(14.0f * dpi_scale);
+
+    ImFontConfig font_cfg;
+    font_cfg.OversampleH = 2;
+    font_cfg.OversampleV = 2;
+    font_cfg.PixelSnapH = true;
+
     const char* segoe_path = "C:\\Windows\\Fonts\\segoeui.ttf";
     if (std::filesystem::exists(segoe_path)) {
-        ImFontConfig cfg;
-        cfg.OversampleH = 2;
-        cfg.OversampleV = 2;
-        cfg.PixelSnapH = true;
-        io.Fonts->AddFontFromFileTTF(segoe_path, font_px, &cfg);
+        io.Fonts->AddFontFromFileTTF(segoe_path, ui_font_px, &font_cfg);
     } else {
         io.Fonts->AddFontDefault();
+    }
+
+    ImFont* mono_font = nullptr;
+    const char* consola_path = "C:\\Windows\\Fonts\\consola.ttf";
+    const char* lucon_path = "C:\\Windows\\Fonts\\lucon.ttf";
+    if (std::filesystem::exists(consola_path)) {
+        mono_font = io.Fonts->AddFontFromFileTTF(consola_path, mono_font_px, &font_cfg);
+    } else if (std::filesystem::exists(lucon_path)) {
+        mono_font = io.Fonts->AddFontFromFileTTF(lucon_path, mono_font_px, &font_cfg);
+    } else {
+        mono_font = io.Fonts->AddFontDefault();
     }
 
     ImGui_ImplWin32_Init(hwnd);
@@ -385,6 +399,7 @@ int main(int argc, char** argv) {
     // Setup Masterboard application and platform hooks
     itk::MasterboardApp app;
     g_app = &app;
+    app.set_mono_font(mono_font);
 
     itk::PlatformHooks hooks;
     hooks.open_root_dialog = []() -> std::string {
@@ -402,6 +417,9 @@ int main(int argc, char** argv) {
         if (g_hwnd) {
             SetWindowTextA(g_hwnd, title.c_str());
         }
+    };
+    hooks.request_quit = []() {
+        PostQuitMessage(0);
     };
 
     std::string app_dir = get_executable_dir();
@@ -448,8 +466,8 @@ int main(int argc, char** argv) {
         app.render_frame(dt);
 
         ImGui::Render();
-        const float clear_dark[4]  = {0.06f, 0.08f, 0.11f, 1.0f};
-        const float clear_light[4] = {0.93f, 0.95f, 0.97f, 1.0f};
+        const float clear_dark[4]  = {0.118f, 0.118f, 0.118f, 1.0f}; // #1E1E1E Dark Graphite
+        const float clear_light[4] = {0.937f, 0.937f, 0.937f, 1.0f}; // #EFEFEF Lab Light
         const float* clear_col = app.is_dark_mode() ? clear_dark : clear_light;
 
         g_pd3dDeviceContext->OMSetRenderTargets(1, &g_mainRenderTargetView, nullptr);
