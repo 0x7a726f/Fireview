@@ -59,7 +59,7 @@ if errorlevel 1 (
 )
 
 echo [2/2] Compiling build\Fireview.exe ...
-cl.exe /nologo /std:c++17 /O2 /EHsc /W3 /MD /MP /D_CRT_SECURE_NO_WARNINGS ^
+cl.exe /nologo /std:c++17 /O2 /EHsc /W3 /MD /MP /D_CRT_SECURE_NO_WARNINGS /DMINIZ_NO_ARCHIVE_APIS /DMINIZ_NO_STDIO ^
     /Isrc /Ithird_party\miniz /Ithird_party\imgui /Ithird_party\imgui\backends /Ithird_party\implot ^
     /Fo:build\obj\ ^
     /Fe:build\Fireview.exe ^

@@ -1,7 +1,7 @@
 @echo off
 setlocal enabledelayedexpansion
 
-set "VERSION=v1.3.3"
+set "VERSION=v1.3.4"
 if not "%~1"=="" set "VERSION=%~1"
 
 set "APP_DIR=%~dp0"
@@ -67,7 +67,7 @@ if errorlevel 1 (
 
 echo.
 echo [2/3] Compiling standalone Fireview.exe (/MT /O2 /GL /LTCG) ...
-cl.exe /nologo /std:c++17 /O2 /GL /MT /EHsc /W3 /MP /DNDEBUG /D_CRT_SECURE_NO_WARNINGS ^
+cl.exe /nologo /std:c++17 /O2 /GL /MT /EHsc /W3 /MP /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /DMINIZ_NO_ARCHIVE_APIS /DMINIZ_NO_STDIO ^
     /Isrc /Ithird_party\miniz /Ithird_party\imgui /Ithird_party\imgui\backends /Ithird_party\implot ^
     /Fo:%OBJ_DIR%\ ^
     /Fe:%STAGE_DIR%\Fireview.exe ^

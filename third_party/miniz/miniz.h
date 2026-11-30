@@ -1,6 +1,13 @@
 #ifndef MINIZ_EXPORT
 #define MINIZ_EXPORT
 #endif
+/* Fireview only uses in-memory ZLIB inflation (mz_uncompress); disable unused ZIP archive & stdio APIs. */
+#ifndef MINIZ_NO_ARCHIVE_APIS
+#define MINIZ_NO_ARCHIVE_APIS
+#endif
+#ifndef MINIZ_NO_STDIO
+#define MINIZ_NO_STDIO
+#endif
 /* miniz.c 3.0.0 - public domain deflate/inflate, zlib-subset, ZIP reading/writing/appending, PNG writing
    See "unlicense" statement at the end of this file.
    Rich Geldreich <richgel99@gmail.com>, last updated Oct. 13, 2013

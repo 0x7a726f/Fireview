@@ -1664,8 +1664,8 @@ struct RendererCircleFill : RendererBase {
                 float sin_a = ImSin(angle);
 
                 // Compute point in plot coordinates
-                ImPlotPoint plot_point(p3D.x + cos_a * radius_in_plot_coords,
-                                      p3D.y + sin_a * radius_in_plot_coords);
+                ImPlotPoint plot_point(p3D.x + (double)cos_a * (double)radius_in_plot_coords,
+                                      p3D.y + (double)sin_a * (double)radius_in_plot_coords);
                 // Transform to pixel coordinates
                 ImVec2 pixel_pos = this->Transformer(plot_point);
 
@@ -1742,10 +1742,10 @@ struct RendererCircleLine : RendererBase {
                 float angle2 = a_step * ((i + 1) % num_segments);
 
                 // Compute points in plot coordinates
-                ImPlotPoint plot_point1(p3D.x + ImCos(angle1) * radius_in_plot_coords,
-                                       p3D.y + ImSin(angle1) * radius_in_plot_coords);
-                ImPlotPoint plot_point2(p3D.x + ImCos(angle2) * radius_in_plot_coords,
-                                       p3D.y + ImSin(angle2) * radius_in_plot_coords);
+                ImPlotPoint plot_point1(p3D.x + (double)ImCos(angle1) * (double)radius_in_plot_coords,
+                                       p3D.y + (double)ImSin(angle1) * (double)radius_in_plot_coords);
+                ImPlotPoint plot_point2(p3D.x + (double)ImCos(angle2) * (double)radius_in_plot_coords,
+                                       p3D.y + (double)ImSin(angle2) * (double)radius_in_plot_coords);
 
                 // Transform to pixel coordinates
                 ImVec2 p1 = this->Transformer(plot_point1);
