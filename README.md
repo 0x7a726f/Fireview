@@ -17,11 +17,11 @@ It includes a built-in C++ `.root` reader and memory-mapped cache.
 
 ## Features
 
-- Whole-chip 2D map with raw or reconstructed data, charge sweep controls, and selectable colormaps.
-- Region selection and comparison using mean, median, standard deviation, active/dead counts, efficiency, and other measurements.
-- Pixel inspector for pinning coordinates and comparing values with regions or the whole chip.
-- Dedicated dead-pixel analysis with column and row histograms and CSV export.
-- Batch export of plots as PNG, SVG, or CERN ROOT `.C` macros.
+- Whole-chip 2D map with raw or ZOH-reconstructed data, charge sweep controls, axis orientation toggle, and selectable colormaps.
+- Region selection and comparison with unrestricted X/Y zoom, outlier-resistant plot framing, mean, median, standard deviation, active/dead counts, efficiency, and 0.1-BC histograms.
+- Pixel inspector for pinning coordinates (`Col`, `Row`, or `pixID`) and comparing values against regions or the whole chip.
+- Dedicated dead-pixel analysis with column/row histograms and CSV export.
+- Selective batch export of publication-styled figures as PNG, SVG, or CERN ROOT `.C` macros (strictly empirical, no fit functions).
 
 ---
 
@@ -37,10 +37,10 @@ build\Fireview.exe
 ### Windows release package
 
 ```bat
-package_release.bat v1.3.3
+package_release.bat v1.3.4
 ```
 
-This creates `dist\Fireview_v1.3.3_win64.zip`.
+This creates `dist\Fireview_v1.3.4_win64.zip` (static CRT, Windows OS system DLLs only, in-memory `miniz` ZLIB with archive/stdio APIs disabled).
 
 ### CMake
 
