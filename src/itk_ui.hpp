@@ -20,6 +20,12 @@ struct PlatformHooks {
     std::function<std::string(const std::string& initial_dir)> pick_folder_dialog;
     std::function<void(const std::string& folder_path)> open_folder;
     std::function<ImTextureID(const uint32_t* rgba, int width, int height)> upload_chip_texture;
+    std::function<bool(const ITKDataset& ds)> gpu_upload_dataset;
+    std::function<bool(int layer, int charge_idx, DataMode mode, ColormapId cmap,
+                       bool include_zero, bool swap_axes, bool fixed_scale, bool dark_mode,
+                       ImTextureID& out_tex, int& out_w, int& out_h,
+                       float& out_vmin, float& out_vmax, double& out_ms)> gpu_render_chip_map;
+    std::string gpu_label;
     std::function<void(const std::string& title)> set_window_title;
     std::function<void()> request_quit;
 };
@@ -59,6 +65,7 @@ public:
 private:
     // Refresh cached analytics & GPU texture lazily via dirty flags
     void sync_state_if_needed();
+    void refresh_active_charge_caches(bool update_wc, bool update_reg);
     void rebuild_chip_texture();
     std::vector<int> build_effective_charge_indices() const;
     std::vector<RegionDef> visible_regions() const;
@@ -253,9 +260,12 @@ private:
     // Lazy compute caches
     bool dirty_texture_ = true;
     bool dirty_chip_stats_ = true;
+    bool dirty_active_charge_ = true;
     bool dirty_whole_chip_ = true;
     bool dirty_regions_ = true;
     bool dirty_pixels_ = true;
+    bool gpu_active_ = false;
+    double last_gpu_ms_ = 0.0;
 
     std::vector<int> cached_eff_charges_;
     DetailedChargeStats cached_chip_summary_;

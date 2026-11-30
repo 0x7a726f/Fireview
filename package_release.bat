@@ -1,7 +1,7 @@
 @echo off
 setlocal enabledelayedexpansion
 
-set "VERSION=v1.3.4"
+set "VERSION=v1.4.0-gpu"
 if not "%~1"=="" set "VERSION=%~1"
 
 set "APP_DIR=%~dp0"
@@ -71,7 +71,7 @@ cl.exe /nologo /std:c++17 /O2 /GL /MT /EHsc /W3 /MP /DNDEBUG /D_CRT_SECURE_NO_WA
     /Isrc /Ithird_party\miniz /Ithird_party\imgui /Ithird_party\imgui\backends /Ithird_party\implot ^
     /Fo:%OBJ_DIR%\ ^
     /Fe:%STAGE_DIR%\Fireview.exe ^
-    src\main.cpp src\itk_ui.cpp src\itk_core.cpp src\itk_native_root.cpp src\itk_pub_export.cpp ^
+    src\main.cpp src\itk_ui.cpp src\itk_core.cpp src\itk_native_root.cpp src\itk_pub_export.cpp src\itk_gpu_dx11.cpp ^
     third_party\miniz\miniz.c ^
     third_party\imgui\imgui.cpp ^
     third_party\imgui\imgui_draw.cpp ^

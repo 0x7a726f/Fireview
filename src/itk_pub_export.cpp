@@ -29,6 +29,7 @@ using std::max;
 #endif
 
 #include "itk_pub_export.hpp"
+#include "itk_thread_pool.hpp"
 #include "miniz.h"
 
 #include <algorithm>
@@ -3597,6 +3598,12 @@ PubExportResult export_publication_diagrams(
     const int n_diag = static_cast<int>(PubDiagramId::COUNT);
     const bool render_visuals = want_png || cfg.export_svg;
 
+    // Warm lazy caches on main thread before spawning parallel diagram renderers
+    (void)dataset.dead_pixels();
+    (void)get_colormap_lut(ctx.colormap);
+
+    std::vector<PubDiagramId> active_diagrams;
+    active_diagrams.reserve(static_cast<size_t>(n_diag));
     for (int i = 0; i < n_diag; ++i) {
         if (!cfg.selected[i]) continue;
         const auto id = static_cast<PubDiagramId>(i);
@@ -3605,7 +3612,22 @@ PubExportResult export_publication_diagrams(
             res.warnings.push_back(skip_reason);
             continue;
         }
-        if (!render_visuals) continue;
+        if (render_visuals) {
+            active_diagrams.push_back(id);
+        }
+    }
+
+    struct DiagJobOut {
+        bool ok = true;
+        std::string err;
+        std::vector<std::string> paths;
+    };
+    std::vector<DiagJobOut> job_outs(active_diagrams.size());
+
+    // Render and save independent publication diagrams in parallel across CPU cores
+    ThreadPool::instance().parallel_for(0u, active_diagrams.size(), [&](size_t idx) {
+        const PubDiagramId id = active_diagrams[idx];
+        DiagJobOut& jo = job_outs[idx];
 
         PubCanvas cv(cfg.width_px, cfg.height_px, want_png, cfg.export_svg);
 
@@ -3660,24 +3682,34 @@ PubExportResult export_publication_diagrams(
         if (want_png) {
             const std::string png_path = path_join_clean(output_dir, std::string(meta.file_slug) + ".png");
             if (cv.save_png(png_path, io_err)) {
-                res.written_paths.push_back(png_path);
-                ++res.files_written;
+                jo.paths.push_back(png_path);
             } else {
-                res.error_msg = io_err;
-                res.ok = false;
-                return res;
+                jo.ok = false;
+                jo.err = io_err;
+                return;
             }
         }
         if (cfg.export_svg) {
             const std::string svg_path = path_join_clean(output_dir, std::string(meta.file_slug) + ".svg");
             if (cv.save_svg(svg_path, io_err)) {
-                res.written_paths.push_back(svg_path);
-                ++res.files_written;
+                jo.paths.push_back(svg_path);
             } else {
-                res.error_msg = io_err;
-                res.ok = false;
-                return res;
+                jo.ok = false;
+                jo.err = io_err;
+                return;
             }
+        }
+    }, 1u);
+
+    for (const auto& jo : job_outs) {
+        if (!jo.ok) {
+            res.error_msg = jo.err;
+            res.ok = false;
+            return res;
+        }
+        for (const auto& p : jo.paths) {
+            res.written_paths.push_back(p);
+            ++res.files_written;
         }
     }
 

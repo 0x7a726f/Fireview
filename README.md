@@ -17,7 +17,8 @@ It includes a built-in C++ `.root` reader and memory-mapped cache.
 
 ## Features
 
-- Whole-chip 2D map with raw or ZOH-reconstructed data, charge sweep controls, axis orientation toggle, and selectable colormaps.
+- **GPU-accelerated 2D chip map** via DirectX 11 Compute Shaders (CS 5.0): uploads dataset cubes to VRAM once and runs GPU min/max reduction and colormap rendering directly to the display texture with automatic CPU fallback.
+- **Multi-core C++17 engine**: parallel ZLIB TBasket `.root` extraction, cache-tiled cube construction, multi-threaded 51-charge region analytics, incremental single-slice charge scrubbing, and parallel publication export.
 - Region selection and comparison with unrestricted X/Y zoom, outlier-resistant plot framing, mean, median, standard deviation, active/dead counts, efficiency, and 0.1-BC histograms.
 - Pixel inspector for pinning coordinates (`Col`, `Row`, or `pixID`) and comparing values against regions or the whole chip.
 - Dedicated dead-pixel analysis with column/row histograms and CSV export.
@@ -37,10 +38,10 @@ build\Fireview.exe
 ### Windows release package
 
 ```bat
-package_release.bat v1.3.4
+package_release.bat v1.4.0-gpu
 ```
 
-This creates `dist\Fireview_v1.3.4_win64.zip` (static CRT, Windows OS system DLLs only, in-memory `miniz` ZLIB with archive/stdio APIs disabled).
+This creates `dist\Fireview_v1.4.0-gpu_win64.zip` (static CRT, Windows OS system DLLs only, in-memory `miniz` ZLIB with archive/stdio APIs disabled).
 
 ### CMake
 

@@ -179,6 +179,12 @@ public:
     // High-speed in-process C++17 empirical analytics (NO FIT FUNCTIONS!)
     DetailedChargeStats compute_chip_summary(int charge_idx, DataMode mode, bool include_zero) const;
 
+    DetailedChargeStats compute_region_detailed_slice(
+        const RegionDef& reg,
+        int charge_idx,
+        DataMode mode,
+        bool include_zero) const;
+
     RegionCompareBundle compare_regions(
         const std::vector<RegionDef>& regions,
         const std::vector<int>& charge_indices,
@@ -191,6 +197,14 @@ public:
         const std::vector<RegionDef>& regions,
         DataMode mode,
         bool include_zero) const;
+
+    // Zero-rescan pixel inspector reusing already-computed Whole-Chip & Region curves
+    std::vector<PixelReport> inspect_pixels_cached(
+        const std::vector<PixelPin>& pixels,
+        const std::vector<int>& charge_indices,
+        const RegionResult& whole_chip,
+        const RegionCompareBundle& reg_bundle,
+        DataMode mode) const;
 
     // Exports (zero fit functions!)
     std::string generate_csv(

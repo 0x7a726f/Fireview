@@ -24,6 +24,7 @@
 
 #include "itk_core.hpp"
 #include "itk_native_root.hpp"
+#include "itk_thread_pool.hpp"
 #include "itk_bin_format.h"
 
 #ifdef USE_CERN_ROOT
@@ -735,7 +736,8 @@ void compute_slice_stats(
     bool include_zero,
     std::vector<float>& scratch,
     ChargeStatPoint& out_summary,
-    DetailedChargeStats* out_detailed) {
+    DetailedChargeStats* out_detailed,
+    bool need_median = true) {
 
     const int n_c = c1 - c0 + 1;
     const int n_r = r1 - r0 + 1;
@@ -745,7 +747,7 @@ void compute_slice_stats(
     out_summary.charge_idx = charge_idx;
     out_summary.charge = charge;
 
-    scratch.clear();
+    if (need_median) scratch.clear();
     if (!slice || n_pixels <= 0) {
         if (out_detailed) {
             out_detailed->summary = out_summary;
@@ -776,9 +778,16 @@ void compute_slice_stats(
     int active_count = 0;
     int zero_count = 0;
     int missing_count = 0;
-    double sum = 0.0;
+    size_t valid_count = 0;
+    double shift_ref = 0.0;
+    double s1 = 0.0;
+    double s2 = 0.0;
     float min_v = (std::numeric_limits<float>::infinity)();
     float max_v = -(std::numeric_limits<float>::infinity)();
+
+    int* hist_ptr = out_detailed ? out_detailed->hist_counts.data() : nullptr;
+    double* row_sum_ptr = out_detailed ? row_sum.data() : nullptr;
+    int* row_cnt_ptr = out_detailed ? row_cnt.data() : nullptr;
 
     for (int c = c0; c <= c1; ++c) {
         const float* col_ptr = slice + static_cast<size_t>(c) * static_cast<size_t>(n_rows);
@@ -799,9 +808,16 @@ void compute_slice_stats(
             }
 
             if ((include_zero && v >= 0.0f) || is_pos) {
-                scratch.push_back(v);
+                if (need_median) scratch.push_back(v);
                 const double dv = static_cast<double>(v);
-                sum += dv;
+                if (valid_count == 0u) {
+                    shift_ref = dv;
+                }
+                const double d = dv - shift_ref;
+                s1 += d;
+                s2 += d * d;
+                ++valid_count;
+
                 if (v < min_v) min_v = v;
                 if (v > max_v) max_v = v;
 
@@ -809,16 +825,16 @@ void compute_slice_stats(
                     col_sum += dv;
                     ++col_cnt;
                     const size_t ri = static_cast<size_t>(r - r0);
-                    row_sum[ri] += dv;
-                    ++row_cnt[ri];
+                    row_sum_ptr[ri] += dv;
+                    ++row_cnt_ptr[ri];
 
                     if (dv >= HIST_MIN && dv <= HIST_MAX) {
-                        int b = static_cast<int>(dv / HIST_WIDTH);
+                        int b = static_cast<int>(dv * 10.0);
                         if (b < 0) b = 0;
                         if (b >= HIST_BINS) b = HIST_BINS - 1;
                         while (b > 0 && dv < kHistEdgeTable.edges[b]) --b;
                         while (b < HIST_BINS - 1 && dv >= kHistEdgeTable.edges[b + 1]) ++b;
-                        ++out_detailed->hist_counts[static_cast<size_t>(b)];
+                        ++hist_ptr[b];
                         ++hist_total;
                     }
                 }
@@ -838,29 +854,28 @@ void compute_slice_stats(
         ? (100.0 * static_cast<double>(active_count) / static_cast<double>(n_pixels))
         : 0.0;
 
-    const size_t n = scratch.size();
-    if (n > 0) {
+    if (valid_count > 0u) {
+        const double dn = static_cast<double>(valid_count);
+        const double mean_offset = s1 / dn;
+        const double mean = shift_ref + mean_offset;
+        const double var = (std::max)(0.0, (s2 - s1 * mean_offset) / dn);
         out_summary.has_value = true;
-        const double mean = sum / static_cast<double>(n);
-        double sq_sum = 0.0;
-        for (size_t i = 0; i < n; ++i) {
-            const double d = static_cast<double>(scratch[i]) - mean;
-            sq_sum += d * d;
-        }
         out_summary.mean = mean;
-        out_summary.std_dev = std::sqrt(sq_sum / static_cast<double>(n));
+        out_summary.std_dev = std::sqrt(var);
         out_summary.min_val = static_cast<double>(min_v);
         out_summary.max_val = static_cast<double>(max_v);
 
-        const size_t mid = n / 2;
-        std::nth_element(scratch.begin(), scratch.begin() + static_cast<std::ptrdiff_t>(mid), scratch.end());
-        const double upper = static_cast<double>(scratch[mid]);
-        if ((n & 1u) == 1u) {
-            out_summary.median = upper;
-        } else {
-            const float lower = *std::max_element(
-                scratch.begin(), scratch.begin() + static_cast<std::ptrdiff_t>(mid));
-            out_summary.median = 0.5 * (static_cast<double>(lower) + upper);
+        if (need_median) {
+            const size_t mid = valid_count / 2u;
+            std::nth_element(scratch.begin(), scratch.begin() + static_cast<std::ptrdiff_t>(mid), scratch.end());
+            const double upper = static_cast<double>(scratch[mid]);
+            if ((valid_count & 1u) == 1u) {
+                out_summary.median = upper;
+            } else {
+                const float lower = *std::max_element(
+                    scratch.begin(), scratch.begin() + static_cast<std::ptrdiff_t>(mid));
+                out_summary.median = 0.5 * (static_cast<double>(lower) + upper);
+            }
         }
     }
 
@@ -1415,6 +1430,36 @@ DetailedChargeStats ITKDataset::compute_chip_summary(int charge_idx, DataMode mo
     return out;
 }
 
+DetailedChargeStats ITKDataset::compute_region_detailed_slice(
+    const RegionDef& reg, int charge_idx, DataMode mode, bool include_zero) const {
+    DetailedChargeStats out{};
+    if (!loaded_ || charge_idx < 0 || charge_idx >= info_.n_charges) {
+        out.hist_counts.assign(HIST_BINS, 0);
+        out.hist_density.assign(HIST_BINS, 0.0);
+        return out;
+    }
+    const RegionDef cr = clamp_region(reg, info_.n_cols, info_.n_rows);
+    thread_local std::vector<float> tl_scratch;
+    const size_t npix = static_cast<size_t>(cr.col_max - cr.col_min + 1) *
+                        static_cast<size_t>(cr.row_max - cr.row_min + 1);
+    if (tl_scratch.capacity() < npix) tl_scratch.reserve(npix);
+
+    ChargeStatPoint summary{};
+    compute_slice_stats(
+        chip_map_ptr(charge_idx, mode),
+        info_.n_rows,
+        cr.col_min, cr.col_max,
+        cr.row_min, cr.row_max,
+        charge_idx,
+        info_.charges[static_cast<size_t>(charge_idx)],
+        include_zero,
+        tl_scratch,
+        summary,
+        &out,
+        true);
+    return out;
+}
+
 RegionCompareBundle ITKDataset::compare_regions(
     const std::vector<RegionDef>& regions,
     const std::vector<int>& charge_indices,
@@ -1447,29 +1492,22 @@ RegionCompareBundle ITKDataset::compare_regions(
         }
     }
 
-    // Pre-clamp all regions and find max pixel count for a single reusable scratch buffer
-    size_t max_region_pixels = 0;
+    // Pre-clamp all regions and pre-allocate outputs so worker threads write to disjoint slots lock-free
     std::vector<RegionDef> clamped_regions;
     clamped_regions.reserve(regions.size());
     for (size_t i = 0; i < regions.size(); ++i) {
-        RegionDef cr = clamp_region(regions[i], info_.n_cols, info_.n_rows);
-        const size_t npix = static_cast<size_t>(cr.col_max - cr.col_min + 1) *
-                            static_cast<size_t>(cr.row_max - cr.row_min + 1);
-        if (npix > max_region_pixels) max_region_pixels = npix;
-        clamped_regions.push_back(cr);
+        clamped_regions.push_back(clamp_region(regions[i], info_.n_cols, info_.n_rows));
     }
-
-    std::vector<float> scratch;
-    scratch.reserve(max_region_pixels);
 
     const float* cube = (mode == DataMode::ZOH) ? tot_zoh_ : tot_raw_;
     const size_t slice_stride = static_cast<size_t>(info_.total_pixels);
     const int n_charges = info_.n_charges;
     const int n_rows = info_.n_rows;
+    const size_t n_reg_count = clamped_regions.size();
 
-    bundle.regions.resize(clamped_regions.size());
+    bundle.regions.resize(n_reg_count);
 
-    for (size_t ri = 0; ri < clamped_regions.size(); ++ri) {
+    for (size_t ri = 0; ri < n_reg_count; ++ri) {
         const RegionDef& reg = clamped_regions[ri];
         RegionResult& rr = bundle.regions[ri];
         rr.region = reg;
@@ -1479,7 +1517,6 @@ RegionCompareBundle ITKDataset::compare_regions(
         const int r1 = reg.row_max;
         rr.n_pixels = (c1 - c0 + 1) * (r1 - r0 + 1);
 
-        // Count permanently dead pixels inside region
         int n_dead = 0;
         for (int c = c0; c <= c1; ++c) {
             const uint8_t* dm_col = dead_mask_ + static_cast<size_t>(c) * static_cast<size_t>(n_rows);
@@ -1491,20 +1528,38 @@ RegionCompareBundle ITKDataset::compare_regions(
 
         rr.full_curve.resize(static_cast<size_t>(n_charges));
         rr.at_charges.resize(valid_charges.size());
+    }
 
-        // Single pass over all 51 charge steps; compute detailed stats directly when requested
-        for (int k = 0; k < n_charges; ++k) {
-            const float* slice = cube + static_cast<size_t>(k) * slice_stride;
-            const double q = info_.charges[static_cast<size_t>(k)];
-            const int slot = first_slot[static_cast<size_t>(k)];
-            DetailedChargeStats* det_ptr = (slot >= 0) ? &rr.at_charges[static_cast<size_t>(slot)] : nullptr;
+    // Parallelize across every (region, charge) slice across all CPU cores
+    const size_t total_tasks = n_reg_count * static_cast<size_t>(n_charges);
+    ThreadPool::instance().parallel_for(0u, total_tasks, [&](size_t task_idx) {
+        const size_t ri = task_idx / static_cast<size_t>(n_charges);
+        const int k = static_cast<int>(task_idx % static_cast<size_t>(n_charges));
+        const RegionDef& reg = clamped_regions[ri];
+        RegionResult& rr = bundle.regions[ri];
 
-            compute_slice_stats(
-                slice, n_rows, c0, c1, r0, r1, k, q, include_zero,
-                scratch, rr.full_curve[static_cast<size_t>(k)], det_ptr);
+        const float* slice = cube + static_cast<size_t>(k) * slice_stride;
+        const double q = info_.charges[static_cast<size_t>(k)];
+        const int slot = first_slot[static_cast<size_t>(k)];
+        DetailedChargeStats* det_ptr = (slot >= 0) ? &rr.at_charges[static_cast<size_t>(slot)] : nullptr;
+        const bool need_median = (det_ptr != nullptr);
+
+        thread_local std::vector<float> tl_scratch;
+        if (need_median && tl_scratch.capacity() < static_cast<size_t>(rr.n_pixels)) {
+            tl_scratch.reserve(static_cast<size_t>(rr.n_pixels));
         }
 
-        // Fill any duplicate charge slots if caller repeated a charge index
+        compute_slice_stats(
+            slice, n_rows,
+            reg.col_min, reg.col_max,
+            reg.row_min, reg.row_max,
+            k, q, include_zero,
+            tl_scratch, rr.full_curve[static_cast<size_t>(k)], det_ptr, need_median);
+    }, 1u);
+
+    // Fill any duplicate charge slots if caller repeated a charge index
+    for (size_t ri = 0; ri < n_reg_count; ++ri) {
+        RegionResult& rr = bundle.regions[ri];
         for (size_t qi = 0; qi < valid_charges.size(); ++qi) {
             const int k = valid_charges[qi];
             const int slot = first_slot[static_cast<size_t>(k)];
@@ -1591,16 +1646,17 @@ std::vector<PixelReport> ITKDataset::inspect_pixels(
     // Flat [qi * n_reg + ri]
     std::vector<ChargeStatPoint> reg_stats(n_q * n_reg);
 
-    for (size_t qi = 0; qi < n_q; ++qi) {
+    ThreadPool::instance().parallel_for(0u, n_q, [&](size_t qi) {
         const int k = valid_charges[qi];
         const double q = info_.charges[static_cast<size_t>(k)];
         const float* slice = chip_map_ptr(k, mode);
+        thread_local std::vector<float> tl_scratch;
 
         compute_slice_stats(
             slice, info_.n_rows,
             0, info_.n_cols - 1,
             0, info_.n_rows - 1,
-            k, q, include_zero, scratch, chip_stats[qi], nullptr);
+            k, q, include_zero, tl_scratch, chip_stats[qi], nullptr, false);
 
         for (size_t ri = 0; ri < n_reg; ++ri) {
             const RegionDef& rdef = clamped_regions[ri];
@@ -1608,9 +1664,9 @@ std::vector<PixelReport> ITKDataset::inspect_pixels(
                 slice, info_.n_rows,
                 rdef.col_min, rdef.col_max,
                 rdef.row_min, rdef.row_max,
-                k, q, include_zero, scratch, reg_stats[qi * n_reg + ri], nullptr);
+                k, q, include_zero, tl_scratch, reg_stats[qi * n_reg + ri], nullptr, false);
         }
-    }
+    }, 1u);
 
     const int n_charges = info_.n_charges;
     const size_t total_pixels = static_cast<size_t>(info_.total_pixels);
@@ -1666,6 +1722,91 @@ std::vector<PixelReport> ITKDataset::inspect_pixels(
                     reg_stats[qi * n_reg + ri],
                     pac.has_tot,
                     pac.tot);
+            }
+        }
+
+        reports.push_back(std::move(rep));
+    }
+
+    return reports;
+}
+
+std::vector<PixelReport> ITKDataset::inspect_pixels_cached(
+    const std::vector<PixelPin>& pixels,
+    const std::vector<int>& charge_indices,
+    const RegionResult& whole_chip,
+    const RegionCompareBundle& reg_bundle,
+    DataMode mode) const {
+
+    std::vector<PixelReport> reports;
+    if (!loaded_ || pixels.empty()) return reports;
+
+    std::vector<int> valid_charges;
+    valid_charges.reserve(charge_indices.size());
+    for (int k : charge_indices) {
+        if (k >= 0 && k < info_.n_charges) valid_charges.push_back(k);
+    }
+
+    const int n_charges = info_.n_charges;
+    const size_t total_pixels = static_cast<size_t>(info_.total_pixels);
+    const size_t n_q = valid_charges.size();
+    const size_t n_reg = reg_bundle.regions.size();
+    reports.reserve(pixels.size());
+
+    for (size_t pi = 0; pi < pixels.size(); ++pi) {
+        const int col = (std::max)(0, (std::min)(info_.n_cols - 1, pixels[pi].col));
+        const int row = (std::max)(0, (std::min)(info_.n_rows - 1, pixels[pi].row));
+        const size_t pid = static_cast<size_t>(col) * static_cast<size_t>(info_.n_rows) +
+                           static_cast<size_t>(row);
+
+        PixelReport rep{};
+        rep.pix_id = static_cast<int>(pid);
+        rep.col = col;
+        rep.row = row;
+        rep.is_dead_all_pulses = (dead_mask_[pid] != 0u);
+
+        const float lc = least_charge_[pid];
+        if (std::isfinite(lc)) {
+            rep.has_least_charge = true;
+            rep.least_charge = static_cast<double>(lc);
+        } else {
+            rep.has_least_charge = false;
+            rep.least_charge = 0.0;
+        }
+
+        rep.curve_zoh.resize(static_cast<size_t>(n_charges));
+        rep.curve_raw.resize(static_cast<size_t>(n_charges));
+        for (int k = 0; k < n_charges; ++k) {
+            const size_t idx = static_cast<size_t>(k) * total_pixels + pid;
+            rep.curve_zoh[static_cast<size_t>(k)] = tot_zoh_[idx];
+            rep.curve_raw[static_cast<size_t>(k)] = tot_raw_[idx];
+        }
+
+        rep.at_charges.resize(n_q);
+        for (size_t qi = 0; qi < n_q; ++qi) {
+            const int k = valid_charges[qi];
+            const float v = (mode == DataMode::ZOH)
+                ? rep.curve_zoh[static_cast<size_t>(k)]
+                : rep.curve_raw[static_cast<size_t>(k)];
+
+            PixelAtCharge& pac = rep.at_charges[qi];
+            pac.charge_idx = k;
+            pac.charge = info_.charges[static_cast<size_t>(k)];
+            pac.has_tot = std::isfinite(v);
+            pac.tot = pac.has_tot ? static_cast<double>(v) : 0.0;
+
+            const ChargeStatPoint wc_stat = (k < static_cast<int>(whole_chip.full_curve.size()))
+                ? whole_chip.full_curve[static_cast<size_t>(k)]
+                : ChargeStatPoint{};
+            pac.vs_chip = make_pixel_vs_target("Whole Chip", wc_stat, pac.has_tot, pac.tot);
+
+            pac.vs_regions.resize(n_reg);
+            for (size_t ri = 0; ri < n_reg; ++ri) {
+                const auto& rr = reg_bundle.regions[ri];
+                const ChargeStatPoint r_stat = (k < static_cast<int>(rr.full_curve.size()))
+                    ? rr.full_curve[static_cast<size_t>(k)]
+                    : ChargeStatPoint{};
+                pac.vs_regions[ri] = make_pixel_vs_target(rr.region.name, r_stat, pac.has_tot, pac.tot);
             }
         }
 

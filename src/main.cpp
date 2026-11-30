@@ -14,6 +14,7 @@
 #include "implot.h"
 
 #include "itk_ui.hpp"
+#include "itk_gpu_dx11.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -130,6 +131,7 @@ private:
 };
 
 DX11Texture g_chipTexture;
+itk::DX11GpuEngine g_gpuEngine;
 
 void CreateRenderTarget() {
     ID3D11Texture2D* pBackBuffer = nullptr;
@@ -488,6 +490,8 @@ int main(int argc, char** argv) {
     ImGui_ImplWin32_Init(hwnd);
     ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
 
+    const bool gpu_ready = g_gpuEngine.init(g_pd3dDevice, g_pd3dDeviceContext);
+
     // Setup Masterboard application and platform hooks
     itk::MasterboardApp app;
     g_app = &app;
@@ -511,6 +515,36 @@ int main(int argc, char** argv) {
     hooks.upload_chip_texture = [](const uint32_t* rgba, int w, int h) -> ImTextureID {
         return g_chipTexture.update(g_pd3dDevice, g_pd3dDeviceContext, rgba, w, h);
     };
+    if (gpu_ready) {
+        hooks.gpu_label = "DX11 CS5.0 (" + g_gpuEngine.adapter_name() + ")";
+        hooks.gpu_upload_dataset = [](const itk::ITKDataset& ds) -> bool {
+            return g_gpuEngine.upload_dataset(ds);
+        };
+        hooks.gpu_render_chip_map = [](int layer, int charge_idx, itk::DataMode mode,
+                                       itk::ColormapId cmap, bool include_zero, bool swap_axes,
+                                       bool fixed_scale, bool dark_mode,
+                                       ImTextureID& out_tex, int& out_w, int& out_h,
+                                       float& out_vmin, float& out_vmax, double& out_ms) -> bool {
+            itk::GpuMapParams p{};
+            p.layer = layer;
+            p.charge_idx = charge_idx;
+            p.data_mode = mode;
+            p.colormap = cmap;
+            p.include_zero = include_zero;
+            p.swap_axes = swap_axes;
+            p.fixed_scale = fixed_scale;
+            p.dark_mode = dark_mode;
+            auto r = g_gpuEngine.render_chip_map(p);
+            if (!r.ok) return false;
+            out_tex = r.tex_id;
+            out_w = r.width;
+            out_h = r.height;
+            out_vmin = r.vmin;
+            out_vmax = r.vmax;
+            out_ms = r.dispatch_ms;
+            return true;
+        };
+    }
     hooks.set_window_title = [](const std::string& title) {
         if (g_hwnd) {
             SetWindowTextA(g_hwnd, title.c_str());
@@ -578,6 +612,7 @@ int main(int argc, char** argv) {
 
     // Reverse-order clean shutdown
     g_app = nullptr;
+    g_gpuEngine.shutdown();
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
     ImPlot::DestroyContext();

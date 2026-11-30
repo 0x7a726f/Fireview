@@ -63,7 +63,7 @@ cl.exe /nologo /std:c++17 /O2 /EHsc /W3 /MD /MP /D_CRT_SECURE_NO_WARNINGS /DMINI
     /Isrc /Ithird_party\miniz /Ithird_party\imgui /Ithird_party\imgui\backends /Ithird_party\implot ^
     /Fo:build\obj\ ^
     /Fe:build\Fireview.exe ^
-    src\main.cpp src\itk_ui.cpp src\itk_core.cpp src\itk_native_root.cpp src\itk_pub_export.cpp ^
+    src\main.cpp src\itk_ui.cpp src\itk_core.cpp src\itk_native_root.cpp src\itk_pub_export.cpp src\itk_gpu_dx11.cpp ^
     third_party\miniz\miniz.c ^
     third_party\imgui\imgui.cpp ^
     third_party\imgui\imgui_draw.cpp ^

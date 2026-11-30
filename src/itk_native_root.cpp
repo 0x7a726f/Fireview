@@ -10,6 +10,7 @@
 
 #include "itk_native_root.hpp"
 #include "itk_bin_format.h"
+#include "itk_thread_pool.hpp"
 #include "miniz.h"
 
 #include <algorithm>
@@ -200,29 +201,32 @@ bool decode_vector_branch_baskets(const uint8_t* file_data,
         }
         total_entries += b.nevbuf;
     }
-    out_offsets.reserve(total_entries + 1);
-    out_offsets.push_back(0u);
-    out_values.reserve((std::min)(total_entries * 51u, static_cast<size_t>(16u * 1024u * 1024u)));
 
-    std::vector<uint8_t> raw;
-    for (size_t bi = 0; bi < baskets.size(); ++bi) {
+    const size_t n_baskets = baskets.size();
+    std::vector<std::vector<uint32_t>> per_lens(n_baskets);
+    std::vector<std::vector<double>> per_vals(n_baskets);
+    std::vector<std::string> per_errs(n_baskets);
+    std::vector<uint8_t> per_ok(n_baskets, 0u);
+
+    // Parallel ZLIB decompression and big-endian std::vector decoding across all CPU cores
+    ThreadPool::instance().parallel_for(0u, n_baskets, [&](size_t bi) {
         const BasketDesc& b = baskets[bi];
         if (b.file_offset + b.nbytes > file_size || b.keylen > b.nbytes) {
-            err_msg = "TBasket byte range out of file bounds.";
-            return false;
+            per_errs[bi] = "TBasket byte range out of file bounds.";
+            return;
         }
 
+        std::vector<uint8_t> raw;
         const uint8_t* payload = file_data + b.file_offset + b.keylen;
         const size_t payload_len = static_cast<size_t>(b.nbytes - b.keylen);
-        if (!decompress_root_payload(payload, payload_len, b.objlen, raw, err_msg)) {
-            return false;
+        if (!decompress_root_payload(payload, payload_len, b.objlen, raw, per_errs[bi])) {
+            return;
         }
 
         const size_t data_end = (b.last >= b.keylen)
             ? (std::min)(raw.size(), static_cast<size_t>(b.last - b.keylen))
             : raw.size();
 
-        // Check for ROOT entry offset table stored right after `data_end`
         bool has_offset_table = false;
         std::vector<uint32_t> entry_starts;
         if (data_end + 4 <= raw.size()) {
@@ -242,14 +246,19 @@ bool decode_vector_branch_baskets(const uint8_t* file_data,
             }
         }
 
+        auto& lens = per_lens[bi];
+        auto& vals = per_vals[bi];
+        lens.reserve(b.nevbuf);
+        vals.reserve((std::min)(static_cast<size_t>(b.nevbuf) * 51u, data_end / 4u + 16u));
+
         size_t cur = 0;
         for (uint32_t e = 0; e < b.nevbuf; ++e) {
             if (has_offset_table) {
                 cur = entry_starts[e];
             }
             if (cur + 6 > data_end) {
-                err_msg = "Unexpected end of TBasket while decoding std::vector entry.";
-                return false;
+                per_errs[bi] = "Unexpected end of TBasket while decoding std::vector entry.";
+                return;
             }
 
             uint32_t bc_word = read_be32(raw.data() + cur);
@@ -260,25 +269,22 @@ bool decode_vector_branch_baskets(const uint8_t* file_data,
                 payload_bytes = bc_word & ~kByteCountMask;
                 cur += 4;
                 if (cur + 6 > data_end) {
-                    err_msg = "Truncated std::vector header after byte count.";
-                    return false;
+                    per_errs[bi] = "Truncated std::vector header after byte count.";
+                    return;
                 }
-                cur += 2; // 2-byte std::vector streamer version (e.g. 9 or 10)
+                cur += 2;
             } else {
-                // Rare unversioned/headerless fallback
                 cur += 2;
             }
 
             const uint32_t count = read_be32(raw.data() + cur);
             cur += 4;
 
-            // Detect double (8 bytes) vs float (4 bytes)
             bool is_float32 = false;
             if (has_bc && count > 0) {
                 if (payload_bytes == 6u + count * 4u) {
                     is_float32 = true;
                 } else if (payload_bytes != 6u + count * 8u) {
-                    // Some ROOT versions add extra padding; check remaining room
                     if (cur + static_cast<size_t>(count) * 8 > data_end &&
                         cur + static_cast<size_t>(count) * 4 <= data_end) {
                         is_float32 = true;
@@ -288,23 +294,53 @@ bool decode_vector_branch_baskets(const uint8_t* file_data,
 
             const size_t elem_size = is_float32 ? 4u : 8u;
             if (cur + static_cast<size_t>(count) * elem_size > data_end) {
-                err_msg = "std::vector element count exceeds TBasket data bounds.";
-                return false;
+                per_errs[bi] = "std::vector element count exceeds TBasket data bounds.";
+                return;
             }
 
             if (is_float32) {
                 for (uint32_t k = 0; k < count; ++k) {
-                    out_values.push_back(static_cast<double>(read_be_f32(raw.data() + cur)));
+                    vals.push_back(static_cast<double>(read_be_f32(raw.data() + cur)));
                     cur += 4;
                 }
             } else {
                 for (uint32_t k = 0; k < count; ++k) {
-                    out_values.push_back(read_be_f64(raw.data() + cur));
+                    vals.push_back(read_be_f64(raw.data() + cur));
                     cur += 8;
                 }
             }
-            out_offsets.push_back(static_cast<uint32_t>(out_values.size()));
+            lens.push_back(count);
         }
+        per_ok[bi] = 1u;
+    }, 1u);
+
+    size_t total_vals = 0;
+    for (size_t bi = 0; bi < n_baskets; ++bi) {
+        if (!per_ok[bi]) {
+            err_msg = per_errs[bi].empty() ? "Failed to decode TBasket." : per_errs[bi];
+            return false;
+        }
+        total_vals += per_vals[bi].size();
+    }
+
+    out_offsets.resize(total_entries + 1u);
+    out_values.resize(total_vals);
+    out_offsets[0] = 0u;
+
+    size_t off_cursor = 1u;
+    size_t val_cursor = 0u;
+    for (size_t bi = 0; bi < n_baskets; ++bi) {
+        const auto& vals = per_vals[bi];
+        const auto& lens = per_lens[bi];
+        if (!vals.empty()) {
+            std::memcpy(out_values.data() + val_cursor, vals.data(), vals.size() * sizeof(double));
+        }
+        uint32_t running = static_cast<uint32_t>(val_cursor);
+        for (uint32_t c : lens) {
+            running += c;
+            out_offsets[off_cursor++] = running;
+        }
+        val_cursor += vals.size();
     }
 
     return true;
@@ -317,33 +353,49 @@ bool decode_int32_branch_baskets(const uint8_t* file_data,
                                  std::string& err_msg) {
     out_ids.clear();
     size_t total_entries = 0;
-    for (const auto& b : baskets) {
+    std::vector<size_t> basket_starts(baskets.size(), 0u);
+    for (size_t bi = 0; bi < baskets.size(); ++bi) {
+        const auto& b = baskets[bi];
         if (b.nevbuf > kMaxTotalBranchEntries || total_entries + b.nevbuf > kMaxTotalBranchEntries) {
             err_msg = "Corrupt ROOT pixID TBasket: entry count exceeds safety limit.";
             return false;
         }
+        basket_starts[bi] = total_entries;
         total_entries += b.nevbuf;
     }
-    out_ids.reserve(total_entries);
 
-    std::vector<uint8_t> raw;
-    for (size_t bi = 0; bi < baskets.size(); ++bi) {
+    out_ids.resize(total_entries);
+    const size_t n_baskets = baskets.size();
+    std::vector<std::string> per_errs(n_baskets);
+    std::vector<uint8_t> per_ok(n_baskets, 0u);
+
+    ThreadPool::instance().parallel_for(0u, n_baskets, [&](size_t bi) {
         const BasketDesc& b = baskets[bi];
         if (b.file_offset + b.nbytes > file_size || b.keylen > b.nbytes) {
-            err_msg = "pixID TBasket byte range out of file bounds.";
-            return false;
+            per_errs[bi] = "pixID TBasket byte range out of file bounds.";
+            return;
         }
+        std::vector<uint8_t> raw;
         const uint8_t* payload = file_data + b.file_offset + b.keylen;
         const size_t payload_len = static_cast<size_t>(b.nbytes - b.keylen);
-        if (!decompress_root_payload(payload, payload_len, b.objlen, raw, err_msg)) {
-            return false;
+        if (!decompress_root_payload(payload, payload_len, b.objlen, raw, per_errs[bi])) {
+            return;
         }
         if (static_cast<size_t>(b.nevbuf) * 4 > raw.size()) {
-            err_msg = "pixID TBasket buffer smaller than fNevBuf * 4.";
-            return false;
+            per_errs[bi] = "pixID TBasket buffer smaller than fNevBuf * 4.";
+            return;
         }
+        int32_t* dst = out_ids.data() + basket_starts[bi];
         for (uint32_t i = 0; i < b.nevbuf; ++i) {
-            out_ids.push_back(read_be_i32(raw.data() + static_cast<size_t>(i) * 4));
+            dst[i] = read_be_i32(raw.data() + static_cast<size_t>(i) * 4);
+        }
+        per_ok[bi] = 1u;
+    }, 1u);
+
+    for (size_t bi = 0; bi < n_baskets; ++bi) {
+        if (!per_ok[bi]) {
+            err_msg = per_errs[bi].empty() ? "Failed to decode pixID TBasket." : per_errs[bi];
+            return false;
         }
     }
     return true;
@@ -524,23 +576,55 @@ bool extract_root_builtin(const std::string& root_path,
     file_data.clear();
     file_data.shrink_to_fit();
 
-    // Pass 1: discover and sort unique charge steps (tolerance 1e-3)
+    // Pass 1: parallel unique charge discovery using cache-resident flat tables (eliminates 7.8M std::map lookups)
+    const size_t n_chunks = (std::min)(ThreadPool::instance().num_threads() * 2u, (n_entries + 4095u) / 4096u);
+    const size_t actual_chunks = (std::max)(static_cast<size_t>(1u), n_chunks);
+    std::vector<std::vector<std::pair<int64_t, double>>> chunk_qs(actual_chunks);
+    std::vector<size_t> chunk_min_len(actual_chunks, (std::numeric_limits<size_t>::max)());
+    std::vector<size_t> chunk_max_len(actual_chunks, 0u);
+
+    ThreadPool::instance().parallel_for(0u, actual_chunks, [&](size_t ci) {
+        const size_t e_begin = (n_entries * ci) / actual_chunks;
+        const size_t e_end   = (n_entries * (ci + 1u)) / actual_chunks;
+        auto& lq = chunk_qs[ci];
+        lq.reserve(64u);
+        size_t lmin = (std::numeric_limits<size_t>::max)();
+        size_t lmax = 0u;
+
+        for (size_t e = e_begin; e < e_end; ++e) {
+            const uint32_t q0 = q_offs[e];
+            const uint32_t q1 = q_offs[e + 1];
+            const size_t len = static_cast<size_t>(q1 - q0);
+            if (len < lmin) lmin = len;
+            if (len > lmax) lmax = len;
+            for (uint32_t i = 0; i < static_cast<uint32_t>(len); ++i) {
+                const double q = q_vals[q0 + i];
+                if (!std::isfinite(q)) continue;
+                const int64_t key = quantize_charge_key(q);
+                // O(1) fast path: pixel charge grids repeat identically across pixels
+                if (i < lq.size() && lq[i].first == key) continue;
+                bool found = false;
+                for (const auto& kv : lq) {
+                    if (kv.first == key) { found = true; break; }
+                }
+                if (!found) {
+                    lq.emplace_back(key, q);
+                }
+            }
+        }
+        chunk_min_len[ci] = lmin;
+        chunk_max_len[ci] = lmax;
+    }, 1u);
+
     std::map<int64_t, double> q_map;
     size_t min_vec_len = (std::numeric_limits<size_t>::max)();
     size_t max_vec_len = 0;
-
-    for (size_t e = 0; e < n_entries; ++e) {
-        const uint32_t q0 = q_offs[e];
-        const uint32_t q1 = q_offs[e + 1];
-        const size_t len = static_cast<size_t>(q1 - q0);
-        if (len < min_vec_len) min_vec_len = len;
-        if (len > max_vec_len) max_vec_len = len;
-        for (uint32_t i = q0; i < q1; ++i) {
-            const double q = q_vals[i];
-            if (!std::isfinite(q)) continue;
-            const int64_t key = quantize_charge_key(q);
-            if (q_map.find(key) == q_map.end()) {
-                q_map[key] = q;
+    for (size_t ci = 0; ci < actual_chunks; ++ci) {
+        if (chunk_min_len[ci] < min_vec_len) min_vec_len = chunk_min_len[ci];
+        if (chunk_max_len[ci] > max_vec_len) max_vec_len = chunk_max_len[ci];
+        for (const auto& kv : chunk_qs[ci]) {
+            if (q_map.find(kv.first) == q_map.end()) {
+                q_map[kv.first] = kv.second;
             }
         }
     }
@@ -573,57 +657,120 @@ bool extract_root_builtin(const std::string& root_path,
     std::vector<float> least_charge(static_cast<size_t>(total_pixels), qnan);
     std::vector<uint8_t> dead_mask(static_cast<size_t>(total_pixels), 1u);
 
-    // Pass 2: populate charge-major ZOH & Raw cubes bit-identically to CERN ROOT extractor
-    std::vector<float> pix_raw_row(n_charges, qnan);
-    for (size_t e = 0; e < n_entries; ++e) {
-        const int64_t pix = (e < pix_ids.size()) ? static_cast<int64_t>(pix_ids[e]) : static_cast<int64_t>(e);
-        if (pix < 0 || static_cast<uint64_t>(pix) >= total_pixels) continue;
+    // Check whether entries map to unique pixel IDs (allows lock-free parallel tiled Pass 2)
+    bool unique_pix_ids = true;
+    bool contiguous_pix_ids = true;
+    if (!pix_ids.empty()) {
+        std::vector<uint8_t> seen(static_cast<size_t>(total_pixels), 0u);
+        for (size_t e = 0; e < n_entries; ++e) {
+            const int64_t p = static_cast<int64_t>(pix_ids[e]);
+            if (p != static_cast<int64_t>(e)) contiguous_pix_ids = false;
+            if (p < 0 || static_cast<uint64_t>(p) >= total_pixels) continue;
+            if (seen[static_cast<size_t>(p)]) {
+                unique_pix_ids = false;
+                break;
+            }
+            seen[static_cast<size_t>(p)] = 1u;
+        }
+    }
 
-        const uint32_t q0 = q_offs[e], q1 = q_offs[e + 1];
-        const uint32_t t0 = t_offs[e], t1 = t_offs[e + 1];
-        const size_t n_pts = (std::min)(static_cast<size_t>(q1 - q0), static_cast<size_t>(t1 - t0));
+    // Pass 2: parallel cache-tiled ZOH & Raw cube construction (bit-identical to serial path)
+    auto process_entry_tile = [&](size_t e_begin, size_t e_end) {
+        constexpr size_t kTilePix = 64u;
+        std::vector<float> tile_raw(kTilePix * static_cast<size_t>(n_charges), qnan);
+        std::vector<float> tile_zoh(kTilePix * static_cast<size_t>(n_charges), 0.0f);
+        size_t tile_pids[kTilePix];
 
-        std::fill(pix_raw_row.begin(), pix_raw_row.end(), qnan);
-        bool has_pos = false;
-        double min_pos_q = std::numeric_limits<double>::infinity();
+        for (size_t base = e_begin; base < e_end; base += kTilePix) {
+            const size_t stop = (std::min)(base + kTilePix, e_end);
+            size_t tcnt = 0;
 
-        for (size_t i = 0; i < n_pts; ++i) {
-            const double q = q_vals[q0 + i];
-            const double t = t_vals[t0 + i];
-            const int k = lookup_charge_idx(unique_charges, q);
-            if (k < 0) continue;
-            pix_raw_row[static_cast<size_t>(k)] = static_cast<float>(t);
-            if (std::isfinite(t) && t > 0.0) {
-                has_pos = true;
-                if (unique_charges[static_cast<size_t>(k)] < min_pos_q) {
-                    min_pos_q = unique_charges[static_cast<size_t>(k)];
+            for (size_t e = base; e < stop; ++e) {
+                const int64_t pix = (e < pix_ids.size()) ? static_cast<int64_t>(pix_ids[e]) : static_cast<int64_t>(e);
+                if (pix < 0 || static_cast<uint64_t>(pix) >= total_pixels) continue;
+
+                const size_t pix_u = static_cast<size_t>(pix);
+                tile_pids[tcnt] = pix_u;
+                float* prow = tile_raw.data() + tcnt * static_cast<size_t>(n_charges);
+                float* zrow = tile_zoh.data() + tcnt * static_cast<size_t>(n_charges);
+                std::fill(prow, prow + n_charges, qnan);
+
+                const uint32_t q0 = q_offs[e], q1 = q_offs[e + 1];
+                const uint32_t t0 = t_offs[e], t1 = t_offs[e + 1];
+                const size_t n_pts = (std::min)(static_cast<size_t>(q1 - q0), static_cast<size_t>(t1 - t0));
+
+                bool has_pos = false;
+                double min_pos_q = std::numeric_limits<double>::infinity();
+                for (size_t i = 0; i < n_pts; ++i) {
+                    const double q = q_vals[q0 + i];
+                    const double t = t_vals[t0 + i];
+                    // O(1) fast path when charge grid aligns directly with unique_charges[i]
+                    int k = -1;
+                    if (i < n_charges && std::fabs(unique_charges[i] - q) <= kChargeMergeTol) {
+                        k = static_cast<int>(i);
+                    } else {
+                        k = lookup_charge_idx(unique_charges, q);
+                    }
+                    if (k < 0) continue;
+                    prow[static_cast<size_t>(k)] = static_cast<float>(t);
+                    if (std::isfinite(t) && t > 0.0) {
+                        has_pos = true;
+                        if (unique_charges[static_cast<size_t>(k)] < min_pos_q) {
+                            min_pos_q = unique_charges[static_cast<size_t>(k)];
+                        }
+                    }
+                }
+
+                if (has_pos) {
+                    dead_mask[pix_u] = 0u;
+                    least_charge[pix_u] = static_cast<float>(min_pos_q);
+                    float last_tot = 0.0f;
+                    for (uint32_t k = 0; k < n_charges; ++k) {
+                        const float rv = prow[k];
+                        if (std::isfinite(rv)) last_tot = rv;
+                        zrow[k] = last_tot;
+                    }
+                } else {
+                    dead_mask[pix_u] = 1u;
+                    least_charge[pix_u] = qnan;
+                    std::fill(zrow, zrow + n_charges, 0.0f);
+                }
+                ++tcnt;
+            }
+
+            // Stream L1-cached tile sequentially per charge slice into charge-major cubes
+            if (contiguous_pix_ids && tcnt == (stop - base) && tcnt > 0) {
+                const size_t p0 = tile_pids[0];
+                for (uint32_t k = 0; k < n_charges; ++k) {
+                    float* dst_raw = tot_raw.data() + static_cast<size_t>(k) * static_cast<size_t>(total_pixels) + p0;
+                    float* dst_zoh = tot_zoh.data() + static_cast<size_t>(k) * static_cast<size_t>(total_pixels) + p0;
+                    for (size_t j = 0; j < tcnt; ++j) {
+                        dst_raw[j] = tile_raw[j * static_cast<size_t>(n_charges) + k];
+                        dst_zoh[j] = tile_zoh[j * static_cast<size_t>(n_charges) + k];
+                    }
+                }
+            } else {
+                for (uint32_t k = 0; k < n_charges; ++k) {
+                    const size_t slice_off = static_cast<size_t>(k) * static_cast<size_t>(total_pixels);
+                    for (size_t j = 0; j < tcnt; ++j) {
+                        const size_t p = tile_pids[j];
+                        tot_raw[slice_off + p] = tile_raw[j * static_cast<size_t>(n_charges) + k];
+                        tot_zoh[slice_off + p] = tile_zoh[j * static_cast<size_t>(n_charges) + k];
+                    }
                 }
             }
         }
+    };
 
-        const size_t pix_u = static_cast<size_t>(pix);
-        if (has_pos) {
-            dead_mask[pix_u] = 0u;
-            least_charge[pix_u] = static_cast<float>(min_pos_q);
-            float last_tot = 0.0f;
-            for (uint32_t k = 0; k < n_charges; ++k) {
-                const float rv = pix_raw_row[k];
-                const size_t idx = static_cast<size_t>(k) * static_cast<size_t>(total_pixels) + pix_u;
-                tot_raw[idx] = rv;
-                if (std::isfinite(rv)) {
-                    last_tot = rv;
-                }
-                tot_zoh[idx] = last_tot;
-            }
-        } else {
-            dead_mask[pix_u] = 1u;
-            least_charge[pix_u] = qnan;
-            for (uint32_t k = 0; k < n_charges; ++k) {
-                const size_t idx = static_cast<size_t>(k) * static_cast<size_t>(total_pixels) + pix_u;
-                tot_raw[idx] = pix_raw_row[k];
-                tot_zoh[idx] = 0.0f;
-            }
-        }
+    if (unique_pix_ids && n_entries >= 4096u) {
+        const size_t n_tiles = (n_entries + 4095u) / 4096u;
+        ThreadPool::instance().parallel_for(0u, n_tiles, [&](size_t ti) {
+            const size_t b = ti * 4096u;
+            const size_t e = (std::min)(b + 4096u, n_entries);
+            process_entry_tile(b, e);
+        }, 1u);
+    } else {
+        process_entry_tile(0u, n_entries);
     }
 
     uint32_t total_dead = 0;

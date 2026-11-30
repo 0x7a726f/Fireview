@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(Fireview VERSION 1.3.4 LANGUAGES C CXX)
+project(Fireview VERSION 1.4.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -32,6 +32,7 @@ set(FIREVIEW_SOURCES
 
 if(WIN32)
     list(APPEND FIREVIEW_SOURCES
+        src/itk_gpu_dx11.cpp
         "${IMGUI_DIR}/backends/imgui_impl_win32.cpp"
         "${IMGUI_DIR}/backends/imgui_impl_dx11.cpp"
         resources/fireview.rc

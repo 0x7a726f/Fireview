@@ -1,4 +1,5 @@
 #include "itk_ui.hpp"
+#include "itk_thread_pool.hpp"
 #include "implot.h"
 
 #include <algorithm>
@@ -408,6 +409,7 @@ void MasterboardApp::set_status(const std::string& msg, bool is_error) {
 void MasterboardApp::mark_all_dirty() {
     dirty_texture_ = true;
     dirty_chip_stats_ = true;
+    dirty_active_charge_ = true;
     dirty_whole_chip_ = true;
     dirty_regions_ = true;
     dirty_pixels_ = true;
@@ -419,8 +421,7 @@ void MasterboardApp::mark_all_dirty() {
 void MasterboardApp::mark_charge_dirty() {
     dirty_texture_ = true;
     dirty_chip_stats_ = true;
-    dirty_whole_chip_ = true;
-    dirty_regions_ = true;
+    dirty_active_charge_ = true;
     dirty_pixels_ = true;
     dirty_macro_ = true;
 }
@@ -588,6 +589,11 @@ bool MasterboardApp::load_file(const std::string& path, bool force_rebuild) {
     const auto& info = dataset_.info();
     if (hooks_.set_window_title) {
         hooks_.set_window_title("Fireview - " + info.filename);
+    }
+    if (hooks_.gpu_upload_dataset) {
+        gpu_active_ = hooks_.gpu_upload_dataset(dataset_);
+    } else {
+        gpu_active_ = false;
     }
 
     init_default_charges_and_regions();
@@ -865,6 +871,27 @@ void MasterboardApp::rebuild_chip_texture() {
     const int n_cols = info.n_cols;
     const int n_rows = info.n_rows;
 
+    // Fast path: DirectX 11 Compute Shader 5.0 directly from VRAM-resident cubes (zero CPU loop, zero PCIe copy)
+    if (gpu_active_ && hooks_.gpu_render_chip_map) {
+        ImTextureID gpu_tex = (ImTextureID)0;
+        int gw = 0, gh = 0;
+        float gvmin = 0.0f, gvmax = 15.0f;
+        double gms = 0.0;
+        if (hooks_.gpu_render_chip_map(
+                static_cast<int>(map_layer_), charge_idx_, data_mode_, colormap_,
+                include_zero_, swap_axes_, fixed_scale_, dark_mode_,
+                gpu_tex, gw, gh, gvmin, gvmax, gms)) {
+            chip_tex_id_ = gpu_tex;
+            tex_w_ = gw;
+            tex_h_ = gh;
+            tex_vmin_ = gvmin;
+            tex_vmax_ = gvmax;
+            last_gpu_ms_ = gms;
+            dirty_texture_ = false;
+            return;
+        }
+    }
+
     tex_w_ = swap_axes_ ? n_cols : n_rows;
     tex_h_ = swap_axes_ ? n_rows : n_cols;
     tex_rgba_.resize(static_cast<size_t>(tex_w_) * static_cast<size_t>(tex_h_));
@@ -991,6 +1018,112 @@ void MasterboardApp::rebuild_chip_texture() {
     dirty_texture_ = false;
 }
 
+void MasterboardApp::refresh_active_charge_caches(bool update_wc, bool update_reg) {
+    const auto& info = dataset_.info();
+    const std::vector<int> old_charges = cached_reg_bundle_.charge_indices;
+    const std::vector<int> new_charges = cached_eff_charges_;
+
+    auto find_old_slot = [&](int q_idx) -> int {
+        for (int i = 0; i < static_cast<int>(old_charges.size()); ++i) {
+            if (old_charges[i] == q_idx) return i;
+        }
+        return -1;
+    };
+
+    // 1. Incrementally update Whole Chip at_charges (reuse existing slots + cached_chip_summary_)
+    if (update_wc && static_cast<int>(cached_whole_chip_.full_curve.size()) == info.n_charges) {
+        std::vector<DetailedChargeStats> new_wc_at(new_charges.size());
+        for (size_t qi = 0; qi < new_charges.size(); ++qi) {
+            const int k = new_charges[qi];
+            if (k == charge_idx_) {
+                new_wc_at[qi] = cached_chip_summary_;
+            } else {
+                const int old_s = find_old_slot(k);
+                if (old_s >= 0 && static_cast<size_t>(old_s) < cached_whole_chip_.at_charges.size()) {
+                    new_wc_at[qi] = std::move(cached_whole_chip_.at_charges[static_cast<size_t>(old_s)]);
+                } else {
+                    new_wc_at[qi] = dataset_.compute_chip_summary(k, data_mode_, include_zero_);
+                }
+            }
+        }
+        cached_whole_chip_.at_charges = std::move(new_wc_at);
+    }
+
+    if (!update_reg) return;
+
+    // 2. Incrementally update each visible region's at_charges (compute ONLY newly-needed slices in parallel)
+    const size_t n_reg = cached_reg_bundle_.regions.size();
+    struct SliceTask {
+        size_t ri;
+        size_t qi;
+        int charge_idx;
+    };
+    std::vector<SliceTask> missing_tasks;
+    std::vector<std::vector<DetailedChargeStats>> new_reg_at(n_reg);
+
+    for (size_t ri = 0; ri < n_reg; ++ri) {
+        auto& rr = cached_reg_bundle_.regions[ri];
+        new_reg_at[ri].resize(new_charges.size());
+        for (size_t qi = 0; qi < new_charges.size(); ++qi) {
+            const int k = new_charges[qi];
+            const int old_s = find_old_slot(k);
+            if (old_s >= 0 && static_cast<size_t>(old_s) < rr.at_charges.size()) {
+                new_reg_at[ri][qi] = std::move(rr.at_charges[static_cast<size_t>(old_s)]);
+            } else {
+                missing_tasks.push_back({ri, qi, k});
+            }
+        }
+    }
+
+    if (!missing_tasks.empty()) {
+        ThreadPool::instance().parallel_for(0u, missing_tasks.size(), [&](size_t ti) {
+            const auto& t = missing_tasks[ti];
+            new_reg_at[t.ri][t.qi] = dataset_.compute_region_detailed_slice(
+                cached_reg_bundle_.regions[t.ri].region, t.charge_idx, data_mode_, include_zero_);
+        }, 1u);
+    }
+
+    for (size_t ri = 0; ri < n_reg; ++ri) {
+        cached_reg_bundle_.regions[ri].at_charges = std::move(new_reg_at[ri]);
+    }
+    cached_reg_bundle_.charge_indices = new_charges;
+
+    // 3. Rebuild lightweight pairwise differences table
+    cached_reg_bundle_.pairwise.clear();
+    if (n_reg >= 2 && !new_charges.empty()) {
+        cached_reg_bundle_.pairwise.reserve(new_charges.size() * (n_reg * (n_reg - 1) / 2));
+        for (size_t qi = 0; qi < new_charges.size(); ++qi) {
+            const int k = new_charges[qi];
+            const double q = info.charges[static_cast<size_t>(k)];
+            for (size_t i = 0; i < n_reg; ++i) {
+                const ChargeStatPoint& sa = cached_reg_bundle_.regions[i].at_charges[qi].summary;
+                for (size_t j = i + 1; j < n_reg; ++j) {
+                    const ChargeStatPoint& sb = cached_reg_bundle_.regions[j].at_charges[qi].summary;
+                    PairwiseDiff pd{};
+                    pd.charge_idx = k;
+                    pd.charge = q;
+                    pd.idx_a = static_cast<int>(i);
+                    pd.idx_b = static_cast<int>(j);
+                    pd.name_a = cached_reg_bundle_.regions[i].region.name;
+                    pd.name_b = cached_reg_bundle_.regions[j].region.name;
+                    if (sa.has_value && sb.has_value) {
+                        pd.valid = true;
+                        pd.mean_a = sa.mean;
+                        pd.mean_b = sb.mean;
+                        pd.delta = sb.mean - sa.mean;
+                        if (sa.mean > 0.0 || sa.mean < 0.0) {
+                            pd.ratio_valid = true;
+                            pd.ratio = sb.mean / sa.mean;
+                            pd.pct_offset = (pd.ratio - 1.0) * 100.0;
+                        }
+                    }
+                    cached_reg_bundle_.pairwise.push_back(pd);
+                }
+            }
+        }
+    }
+}
+
 void MasterboardApp::sync_state_if_needed() {
     if (!dataset_.is_loaded()) return;
     const auto& info = dataset_.info();
@@ -1004,9 +1137,12 @@ void MasterboardApp::sync_state_if_needed() {
         dirty_chip_stats_ = false;
     }
 
-    if (dirty_whole_chip_ || dirty_regions_ || dirty_pixels_) {
+    if (dirty_whole_chip_ || dirty_regions_ || dirty_active_charge_ || dirty_pixels_) {
         cached_eff_charges_ = build_effective_charge_indices();
     }
+
+    const bool did_full_wc = dirty_whole_chip_;
+    const bool did_full_reg = dirty_regions_;
 
     if (dirty_whole_chip_) {
         RegionDef wc;
@@ -1035,10 +1171,16 @@ void MasterboardApp::sync_state_if_needed() {
         dirty_regions_ = false;
     }
 
+    if (dirty_active_charge_) {
+        if (!did_full_wc || !did_full_reg) {
+            refresh_active_charge_caches(!did_full_wc, !did_full_reg);
+        }
+        dirty_active_charge_ = false;
+    }
+
     if (dirty_pixels_) {
-        auto vis = visible_regions();
-        cached_pixel_reports_ = dataset_.inspect_pixels(
-            pinned_pixels_, cached_eff_charges_, vis, data_mode_, include_zero_);
+        cached_pixel_reports_ = dataset_.inspect_pixels_cached(
+            pinned_pixels_, cached_eff_charges_, cached_whole_chip_, cached_reg_bundle_, data_mode_);
         dirty_pixels_ = false;
     }
 
@@ -2477,9 +2619,14 @@ void MasterboardApp::render_status_bar() {
                         : (dark_mode_ ? ImVec4(0.65f, 0.78f, 0.90f, 1.0f) : ImVec4(0.11f, 0.37f, 0.62f, 1.0f));
     } else if (dataset_.is_loaded()) {
         const auto& info = dataset_.info();
-        char rbuf[160];
-        std::snprintf(rbuf, sizeof(rbuf), "%s | %s (%.1f ms)",
-                      info.filename.c_str(), info.engine_used.c_str(), info.load_time_ms);
+        char rbuf[220];
+        if (gpu_active_ && !hooks_.gpu_label.empty()) {
+            std::snprintf(rbuf, sizeof(rbuf), "%s | GPU: DX11 CS5.0 (%.2f ms) | Load %.1f ms",
+                          info.filename.c_str(), last_gpu_ms_, info.load_time_ms);
+        } else {
+            std::snprintf(rbuf, sizeof(rbuf), "%s | %s (%.1f ms)",
+                          info.filename.c_str(), info.engine_used.c_str(), info.load_time_ms);
+        }
         right_txt = rbuf;
     } else {
         right_txt = "No dataset";
