@@ -17,12 +17,12 @@ It includes a built-in C++ `.root` reader and memory-mapped cache.
 
 ## Features
 
-- **GPU-accelerated 2D chip map** via DirectX 11 Compute Shaders (CS 5.0): uploads dataset cubes to VRAM once and runs GPU min/max reduction and colormap rendering directly to the display texture with automatic CPU fallback.
-- **Multi-core C++17 engine**: parallel ZLIB TBasket `.root` extraction, cache-tiled cube construction, multi-threaded 51-charge region analytics, incremental single-slice charge scrubbing, and parallel publication export.
-- Region selection and comparison with unrestricted X/Y zoom, outlier-resistant plot framing, mean, median, standard deviation, active/dead counts, efficiency, and 0.1-BC histograms.
-- Pixel inspector for pinning coordinates (`Col`, `Row`, or `pixID`) and comparing values against regions or the whole chip.
-- Dedicated dead-pixel analysis with column/row histograms and CSV export.
-- Selective batch export of publication-styled figures as PNG, SVG, or CERN ROOT `.C` macros (strictly empirical, no fit functions).
+- GPU-accelerated 2D chip map (DirectX 11 compute shaders with automatic CPU fallback), raw or ZOH-reconstructed data, charge sweep controls, axis toggle, and colormaps.
+- Multi-threaded `.root` reader, region analytics, incremental charge scrubbing, and parallel batch export.
+- Region selection and comparison with free X/Y zoom, mean, median, standard deviation, active/dead counts, efficiency, and 0.1-BC histograms.
+- Pixel inspector for pinning coordinates (`Col`, `Row`, or `pixID`) against regions or the whole chip.
+- Dead-pixel analysis with column/row histograms and CSV export.
+- Batch export of empirical plots as PNG, SVG, or CERN ROOT `.C` macros (no fit functions).
 
 ---
 
@@ -38,10 +38,10 @@ build\Fireview.exe
 ### Windows release package
 
 ```bat
-package_release.bat v1.4.0-gpu
+package_release.bat v1.4.0
 ```
 
-This creates `dist\Fireview_v1.4.0-gpu_win64.zip` (static CRT, Windows OS system DLLs only, in-memory `miniz` ZLIB with archive/stdio APIs disabled).
+This creates `dist\Fireview_v1.4.0_win64.zip`.
 
 ### CMake
 
