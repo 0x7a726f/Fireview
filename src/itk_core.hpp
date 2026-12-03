@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cmath>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -248,6 +249,7 @@ private:
     const float* least_charge_ = nullptr;
     const uint8_t* dead_mask_ = nullptr;
 
+    mutable std::mutex dead_list_mtx_;
     mutable bool dead_list_ready_ = false;
     mutable std::vector<DeadPixelEntry> dead_list_;
 };

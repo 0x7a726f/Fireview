@@ -56,7 +56,7 @@ struct alignas(16) MinMaxCB {
     uint32_t count;
     uint32_t slice_offset;
     uint32_t include_zero;
-    uint32_t pad0;
+    uint32_t grid_stride;
 };
 
 static const char* kHlslColorize = R"HLSL(
@@ -119,7 +119,7 @@ void main(uint3 dtid : SV_DispatchThreadID) {
     if (layer == 0u) {
         float v = (use_raw != 0u) ? g_raw[slice_offset + pid] : g_zoh[slice_offset + pid];
         if (!isnan(v) && !isinf(v)) {
-            if (include_zero == 0u && v <= 0.0f) {
+            if ((include_zero == 0u && v <= 0.0f) || v < 0.0f) {
                 px = col_zero;
             } else {
                 int idx = (int)floor((v - vmin) * inv_span + 0.5f);
@@ -130,7 +130,7 @@ void main(uint3 dtid : SV_DispatchThreadID) {
     } else if (layer == 1u) {
         float v = g_least[pid];
         px = col_dead;
-        if (!isnan(v) && !isinf(v) && v > 0.0f) {
+        if (!isnan(v) && !isinf(v) && v >= 0.0f) {
             int idx = (int)floor((v - vmin) * inv_span + 0.5f);
             idx = clamp(idx, 0, 255);
             px = g_lut[cmap_offset + (uint)idx];
@@ -157,7 +157,7 @@ cbuffer MinMaxParams : register(b0) {
     uint count;
     uint slice_offset;
     uint include_zero;
-    uint pad0;
+    uint grid_stride;
 };
 
 StructuredBuffer<float> g_src : register(t0);
@@ -173,12 +173,12 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint3 dtid : SV
     float lo = kPosInf;
     float hi = kNegInf;
 
-    uint idx = dtid.x;
-    if (idx < count) {
+    uint stride = max(grid_stride, 256u);
+    for (uint idx = dtid.x; idx < count; idx += stride) {
         float v = g_src[slice_offset + idx];
-        if (!isnan(v) && !isinf(v) && (include_zero != 0u || v > 0.0f)) {
-            lo = v;
-            hi = v;
+        if (!isnan(v) && !isinf(v) && ((include_zero != 0u && v >= 0.0f) || v > 0.0f)) {
+            lo = min(lo, v);
+            hi = max(hi, v);
         }
     }
 
@@ -254,7 +254,7 @@ bool compile_cs(ID3D11Device* device, const char* src, ID3D11ComputeShader** out
     ID3DBlob* err = nullptr;
     HRESULT hr = D3DCompile(
         src, std::strlen(src), nullptr, nullptr, nullptr,
-        "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+        "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS, 0,
         &blob, &err);
     safe_release(err);
     if (FAILED(hr) || !blob) {
@@ -482,6 +482,10 @@ bool DX11GpuEngine::upload_dataset(const ITKDataset& ds) {
 
     const size_t total_px = static_cast<size_t>(info.total_pixels);
     const size_t cube_elems = static_cast<size_t>(info.n_charges) * total_px;
+    // Stay safely within DX11 structured buffer byte limit (< 2 GiB)
+    if (cube_elems == 0u || cube_elems > (static_cast<size_t>(0x7FFFFFFFu) / sizeof(float))) {
+        return false;
+    }
 
     const float* zoh_ptr = ds.chip_map_ptr(0, DataMode::ZOH);
     const float* raw_ptr = ds.chip_map_ptr(0, DataMode::Raw);
@@ -561,8 +565,9 @@ bool DX11GpuEngine::ensure_output_texture(int w, int h) {
 bool DX11GpuEngine::run_gpu_minmax(int source_kind, int charge_idx, bool include_zero,
                                    float& out_min, float& out_max) {
     if (!ready_ || !dataset_uploaded_ || total_pixels_ <= 0) return false;
-    const uint32_t groups = (static_cast<uint32_t>(total_pixels_) + 255u) / 256u;
-    if (groups == 0u || groups > static_cast<uint32_t>(kMaxReduceGroups)) return false;
+    const uint32_t needed_groups = (static_cast<uint32_t>(total_pixels_) + 255u) / 256u;
+    if (needed_groups == 0u) return false;
+    const uint32_t groups = (std::min)(needed_groups, static_cast<uint32_t>(kMaxReduceGroups));
 
     ID3D11ShaderResourceView* src_srv = nullptr;
     uint32_t slice_off = 0u;
@@ -577,7 +582,7 @@ bool DX11GpuEngine::run_gpu_minmax(int source_kind, int charge_idx, bool include
         slice_off = 0u;
     }
 
-    // Pass 1: 153,600 -> 600 partial float2(min, max)
+    // Pass 1: arbitrary pixel count -> up to kMaxReduceGroups partial float2(min, max) via grid-stride loop
     {
         D3D11_MAPPED_SUBRESOURCE mapped = {};
         if (FAILED(ctx_->Map(cb_minmax_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
@@ -585,6 +590,7 @@ bool DX11GpuEngine::run_gpu_minmax(int source_kind, int charge_idx, bool include
         cb.count = static_cast<uint32_t>(total_pixels_);
         cb.slice_offset = slice_off;
         cb.include_zero = include_zero ? 1u : 0u;
+        cb.grid_stride = groups * 256u;
         std::memcpy(mapped.pData, &cb, sizeof(cb));
         ctx_->Unmap(cb_minmax_, 0);
     }
@@ -660,7 +666,7 @@ GpuMapResult DX11GpuEngine::render_chip_map(const GpuMapParams& params) {
         vmin = 0.0f;
         vmax = max_charge_;
         float lo = 0.0f, hi = max_charge_;
-        if (run_gpu_minmax(2, 0, false, lo, hi)) {
+        if (run_gpu_minmax(2, 0, true, lo, hi)) {
             vmin = lo;
             vmax = hi;
         }

@@ -632,19 +632,24 @@ bool extract_root_in_process(const std::string& root_path, const std::string& ou
                 t_ptr = t_sorted.data();
             }
 
-            bool has_positive = false;
-            float first_pos_charge = qnan;
             for (size_t i = 0; i < len; ++i) {
                 const double q = q_ptr[i];
                 const double t = t_ptr[i];
                 const int k = find_charge_index_root(unique_charges, q);
-                if (k >= 0) {
+                if (k >= 0 && std::isfinite(t)) {
                     tot_raw[static_cast<size_t>(k) * static_cast<size_t>(total_pixels) + pix] =
                         static_cast<float>(t);
                 }
-                if (!has_positive && t > 0.0) {
+            }
+
+            bool has_positive = false;
+            float first_pos_charge = qnan;
+            for (uint32_t k = 0; k < n_charges; ++k) {
+                const float tv = tot_raw[static_cast<size_t>(k) * static_cast<size_t>(total_pixels) + pix];
+                if (std::isfinite(tv) && tv > 0.0f) {
                     has_positive = true;
-                    first_pos_charge = static_cast<float>(q);
+                    first_pos_charge = static_cast<float>(unique_charges[k]);
+                    break;
                 }
             }
 
@@ -876,6 +881,8 @@ void compute_slice_stats(
                     scratch.begin(), scratch.begin() + static_cast<std::ptrdiff_t>(mid));
                 out_summary.median = 0.5 * (static_cast<double>(lower) + upper);
             }
+        } else {
+            out_summary.median = qnan;
         }
     }
 
@@ -1020,8 +1027,11 @@ void ITKDataset::close() {
     tot_raw_ = nullptr;
     least_charge_ = nullptr;
     dead_mask_ = nullptr;
-    dead_list_ready_ = false;
-    dead_list_.clear();
+    {
+        std::lock_guard<std::mutex> lk(dead_list_mtx_);
+        dead_list_ready_ = false;
+        dead_list_.clear();
+    }
     info_ = DatasetInfo{};
 }
 
@@ -1378,9 +1388,13 @@ bool ITKDataset::pixel_is_dead(int col, int row) const {
 }
 
 const std::vector<DeadPixelEntry>& ITKDataset::dead_pixels() const {
+    std::lock_guard<std::mutex> lk(dead_list_mtx_);
     if (!dead_list_ready_ && loaded_ && dead_mask_) {
         dead_list_.clear();
-        dead_list_.reserve(static_cast<size_t>(info_.total_dead_pixels > 0 ? info_.total_dead_pixels : 0));
+        const int cap = (info_.total_dead_pixels > 0)
+            ? (std::min)(info_.total_dead_pixels, info_.total_pixels)
+            : 0;
+        dead_list_.reserve(static_cast<size_t>(cap));
         const int n_cols = info_.n_cols;
         const int n_rows = info_.n_rows;
         for (int c = 0; c < n_cols; ++c) {
@@ -1592,7 +1606,7 @@ RegionCompareBundle ITKDataset::compare_regions(
                         pd.mean_a = sa.mean;
                         pd.mean_b = sb.mean;
                         pd.delta = sb.mean - sa.mean;
-                        if (sa.mean > 0.0 || sa.mean < 0.0) {
+                        if (std::fabs(sa.mean) > 1e-12) {
                             pd.ratio_valid = true;
                             pd.ratio = sb.mean / sa.mean;
                             pd.pct_offset = (pd.ratio - 1.0) * 100.0;
@@ -1630,9 +1644,6 @@ std::vector<PixelReport> ITKDataset::inspect_pixels(
     }
 
     // Precompute whole-chip and per-region stats at each requested charge step once
-    std::vector<float> scratch;
-    scratch.reserve(static_cast<size_t>(info_.total_pixels));
-
     const size_t n_q = valid_charges.size();
     const size_t n_reg = regions.size();
 

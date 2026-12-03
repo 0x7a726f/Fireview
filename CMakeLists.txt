@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(Fireview VERSION 1.4.0 LANGUAGES C CXX)
+project(Fireview VERSION 1.4.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -50,12 +50,13 @@ if(WIN32)
 else()
     find_package(OpenGL REQUIRED)
     find_package(glfw3 REQUIRED)
+    find_package(Threads REQUIRED)
     list(APPEND FIREVIEW_SOURCES
         "${IMGUI_DIR}/backends/imgui_impl_glfw.cpp"
         "${IMGUI_DIR}/backends/imgui_impl_opengl3.cpp"
     )
     add_executable(Fireview ${FIREVIEW_SOURCES})
-    target_link_libraries(Fireview PRIVATE OpenGL::GL glfw ${CMAKE_DL_LIBS})
+    target_link_libraries(Fireview PRIVATE OpenGL::GL glfw Threads::Threads ${CMAKE_DL_LIBS})
     target_compile_options(Fireview PRIVATE -O3 -Wall -Wextra)
 endif()
 

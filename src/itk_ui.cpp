@@ -162,23 +162,13 @@ void compute_robust_y_range(const std::vector<double>& values,
     out_hi = hi;
 }
 
-// Compute outlier-resistant Y-axis upper bound for histograms/bar charts (initial/reset only; never locks user zoom)
+// Compute Y-axis upper bound for histograms/bar charts with clean headroom (never clips physical ToT peaks; never locks user zoom)
 double compute_robust_hist_ymax(const std::vector<double>& values, double min_hi = 1.0) {
-    std::vector<double> pos;
-    pos.reserve(values.size());
+    double vmax = 0.0;
     for (double v : values) {
-        if (std::isfinite(v) && v > 0.0) pos.push_back(v);
+        if (std::isfinite(v) && v > vmax) vmax = v;
     }
-    if (pos.empty()) return min_hi;
-    std::sort(pos.begin(), pos.end());
-    const size_t n = pos.size();
-    const double vmax = pos.back();
-    if (n >= 10) {
-        const double p95 = pos[static_cast<size_t>(0.95 * static_cast<double>(n - 1))];
-        if (p95 > 0.0 && vmax > 3.0 * p95) {
-            return (std::max)(p95 * 1.65, min_hi);
-        }
-    }
+    if (vmax <= 0.0) return min_hi;
     return (std::max)(vmax * 1.18, min_hi);
 }
 
@@ -570,9 +560,25 @@ void MasterboardApp::init_default_charges_and_regions() {
 bool MasterboardApp::load_file(const std::string& path, bool force_rebuild) {
     std::string err;
     if (!dataset_.load(path, force_rebuild, err)) {
+        selected_file_idx_ = -1;
+        gpu_active_ = false;
+        chip_tex_id_ = (ImTextureID)0;
+        filtered_dead_indices_.clear();
+        dead_per_col_.clear();
+        dead_per_row_.clear();
+        cached_wc_charges_.clear();
+        if (hooks_.gpu_release_dataset) {
+            hooks_.gpu_release_dataset();
+        }
         set_status("Load error (" + basename_only(path) + "): " + err, true);
         return false;
     }
+
+    // Clear stale per-dataset caches immediately to prevent any mid-frame OOB access
+    filtered_dead_indices_.clear();
+    dead_per_col_.clear();
+    dead_per_row_.clear();
+    cached_wc_charges_.clear();
 
     selected_file_idx_ = -1;
     for (int i = 0; i < static_cast<int>(discovered_files_.size()); ++i) {
@@ -602,6 +608,9 @@ bool MasterboardApp::load_file(const std::string& path, bool force_rebuild) {
     ++diff_scale_gen_;
     last_hist_q_ = -1;
     last_prof_q_ = -1;
+
+    // Immediately populate caches so any UI rendered later in the same frame sees consistent data
+    sync_state_if_needed();
 
     char buf[256];
     std::snprintf(buf, sizeof(buf), "Loaded %s (%d Q steps, %d always-dead px) in %.1f ms",
@@ -800,7 +809,7 @@ void MasterboardApp::export_root_macro() {
     if (!dataset_.is_loaded() || !hooks_.save_file_dialog) return;
     if (dirty_macro_) {
         root_macro_preview_ = dataset_.generate_root_macro(
-            cached_eff_charges_, visible_regions(), pinned_pixels_, data_mode_, include_zero_);
+            build_effective_charge_indices(), visible_regions(), pinned_pixels_, data_mode_, include_zero_);
         dirty_macro_ = false;
     }
     std::string out_path = hooks_.save_file_dialog("analyze_itk_empirical.C", "CERN ROOT Macro (*.C)", "C");
@@ -912,7 +921,7 @@ void MasterboardApp::rebuild_chip_texture() {
             float hi = -std::numeric_limits<float>::infinity();
             for (int i = 0; i < info.total_pixels; ++i) {
                 float v = ptr[i];
-                if (std::isfinite(v) && (include_zero_ || v > 0.0f)) {
+                if (std::isfinite(v) && ((include_zero_ && v >= 0.0f) || v > 0.0f)) {
                     if (v < lo) lo = v;
                     if (v > hi) hi = v;
                 }
@@ -933,7 +942,7 @@ void MasterboardApp::rebuild_chip_texture() {
                 float v = ptr ? ptr[col * n_rows + row] : std::numeric_limits<float>::quiet_NaN();
                 uint32_t px = col_nan;
                 if (std::isfinite(v)) {
-                    if (!include_zero_ && v <= 0.0f) {
+                    if ((!include_zero_ && v <= 0.0f) || v < 0.0f) {
                         px = col_zero;
                     } else {
                         int idx = static_cast<int>((v - vmin) * inv_span + 0.5f);
@@ -953,7 +962,7 @@ void MasterboardApp::rebuild_chip_texture() {
             float hi = -std::numeric_limits<float>::infinity();
             for (int i = 0; i < info.total_pixels; ++i) {
                 float v = ptr[i];
-                if (std::isfinite(v) && v > 0.0f) {
+                if (std::isfinite(v) && v >= 0.0f) {
                     if (v < lo) lo = v;
                     if (v > hi) hi = v;
                 }
@@ -973,7 +982,7 @@ void MasterboardApp::rebuild_chip_texture() {
                 int row = swap_axes_ ? (n_rows - 1 - ty) : tx;
                 float v = ptr ? ptr[col * n_rows + row] : std::numeric_limits<float>::quiet_NaN();
                 uint32_t px = col_dead;
-                if (std::isfinite(v) && v > 0.0f) {
+                if (std::isfinite(v) && v >= 0.0f) {
                     int idx = static_cast<int>((v - vmin) * inv_span + 0.5f);
                     idx = std::clamp(idx, 0, 255);
                     px = lut.rgba[idx];
@@ -1020,36 +1029,44 @@ void MasterboardApp::rebuild_chip_texture() {
 
 void MasterboardApp::refresh_active_charge_caches(bool update_wc, bool update_reg) {
     const auto& info = dataset_.info();
-    const std::vector<int> old_charges = cached_reg_bundle_.charge_indices;
     const std::vector<int> new_charges = cached_eff_charges_;
 
-    auto find_old_slot = [&](int q_idx) -> int {
-        for (int i = 0; i < static_cast<int>(old_charges.size()); ++i) {
-            if (old_charges[i] == q_idx) return i;
-        }
-        return -1;
-    };
-
-    // 1. Incrementally update Whole Chip at_charges (reuse existing slots + cached_chip_summary_)
+    // 1. Incrementally update Whole Chip at_charges using its OWN charge_idx tags (never borrows reg_bundle)
     if (update_wc && static_cast<int>(cached_whole_chip_.full_curve.size()) == info.n_charges) {
+        std::vector<DetailedChargeStats> old_wc = std::move(cached_whole_chip_.at_charges);
+        auto find_old_wc_slot = [&](int q_idx) -> int {
+            for (int i = 0; i < static_cast<int>(old_wc.size()); ++i) {
+                if (old_wc[static_cast<size_t>(i)].summary.charge_idx == q_idx) return i;
+            }
+            return -1;
+        };
         std::vector<DetailedChargeStats> new_wc_at(new_charges.size());
         for (size_t qi = 0; qi < new_charges.size(); ++qi) {
             const int k = new_charges[qi];
             if (k == charge_idx_) {
                 new_wc_at[qi] = cached_chip_summary_;
             } else {
-                const int old_s = find_old_slot(k);
-                if (old_s >= 0 && static_cast<size_t>(old_s) < cached_whole_chip_.at_charges.size()) {
-                    new_wc_at[qi] = std::move(cached_whole_chip_.at_charges[static_cast<size_t>(old_s)]);
+                const int old_s = find_old_wc_slot(k);
+                if (old_s >= 0) {
+                    new_wc_at[qi] = std::move(old_wc[static_cast<size_t>(old_s)]);
                 } else {
                     new_wc_at[qi] = dataset_.compute_chip_summary(k, data_mode_, include_zero_);
                 }
             }
         }
         cached_whole_chip_.at_charges = std::move(new_wc_at);
+        cached_wc_charges_ = new_charges;
     }
 
     if (!update_reg) return;
+
+    const std::vector<int> old_reg_charges = cached_reg_bundle_.charge_indices;
+    auto find_old_reg_slot = [&](int q_idx) -> int {
+        for (int i = 0; i < static_cast<int>(old_reg_charges.size()); ++i) {
+            if (old_reg_charges[i] == q_idx) return i;
+        }
+        return -1;
+    };
 
     // 2. Incrementally update each visible region's at_charges (compute ONLY newly-needed slices in parallel)
     const size_t n_reg = cached_reg_bundle_.regions.size();
@@ -1066,7 +1083,7 @@ void MasterboardApp::refresh_active_charge_caches(bool update_wc, bool update_re
         new_reg_at[ri].resize(new_charges.size());
         for (size_t qi = 0; qi < new_charges.size(); ++qi) {
             const int k = new_charges[qi];
-            const int old_s = find_old_slot(k);
+            const int old_s = find_old_reg_slot(k);
             if (old_s >= 0 && static_cast<size_t>(old_s) < rr.at_charges.size()) {
                 new_reg_at[ri][qi] = std::move(rr.at_charges[static_cast<size_t>(old_s)]);
             } else {
@@ -1156,8 +1173,10 @@ void MasterboardApp::sync_state_if_needed() {
         auto bundle = dataset_.compare_regions({wc}, cached_eff_charges_, data_mode_, include_zero_);
         if (!bundle.regions.empty()) {
             cached_whole_chip_ = std::move(bundle.regions[0]);
+            cached_wc_charges_ = cached_eff_charges_;
         } else {
             cached_whole_chip_ = RegionResult{};
+            cached_wc_charges_.clear();
         }
         dirty_whole_chip_ = false;
     }
@@ -2569,7 +2588,7 @@ void MasterboardApp::render_status_bar() {
         char tot_s[24], lq_s[24];
         if (is_finite_f(tot)) std::snprintf(tot_s, sizeof(tot_s), "%.2f BC", tot);
         else std::snprintf(tot_s, sizeof(tot_s), "NaN");
-        if (is_finite_f(lq) && lq > 0.0f) std::snprintf(lq_s, sizeof(lq_s), "%s", format_charge_short(lq).c_str());
+        if (is_finite_f(lq) && lq >= 0.0f) std::snprintf(lq_s, sizeof(lq_s), "%s", format_charge_short(lq).c_str());
         else std::snprintf(lq_s, sizeof(lq_s), "Never");
 
         ImGui::Text("(%3d,%3d) ID:%6d | ToT:%7s | Q_on:%5s |",
@@ -2867,7 +2886,8 @@ void MasterboardApp::render_tab_regions_compare() {
     ImGui::SameLine();
 
     const double preset_qs[] = {1500.0, 3000.0, 6000.0, 9000.0, 15000.0, 30000.0};
-    for (double pq : preset_qs) {
+    for (int pi = 0; pi < 6; ++pi) {
+        const double pq = preset_qs[pi];
         int qidx = find_nearest_charge_idx(pq);
         auto it = std::find(selected_charges_.begin(), selected_charges_.end(), qidx);
         bool selected = (it != selected_charges_.end());
@@ -2875,7 +2895,7 @@ void MasterboardApp::render_tab_regions_compare() {
             ImGui::PushStyleColor(ImGuiCol_Button, active_accent);
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
         }
-        std::string lbl = format_charge_short(info.charges[qidx]) + "##sc" + std::to_string(qidx);
+        std::string lbl = format_charge_short(info.charges[qidx]) + "##sc" + std::to_string(pi);
         if (ImGui::SmallButton(lbl.c_str())) {
             if (selected) {
                 selected_charges_.erase(it);
@@ -2883,6 +2903,7 @@ void MasterboardApp::render_tab_regions_compare() {
                 selected_charges_.push_back(qidx);
                 std::sort(selected_charges_.begin(), selected_charges_.end());
             }
+            ++hist_scale_gen_;
             mark_charge_dirty();
         }
         if (selected) ImGui::PopStyleColor(2);
@@ -2894,6 +2915,7 @@ void MasterboardApp::render_tab_regions_compare() {
         if (ImGui::SmallButton(pin_lbl.c_str())) {
             selected_charges_.push_back(charge_idx_);
             std::sort(selected_charges_.begin(), selected_charges_.end());
+            ++hist_scale_gen_;
             mark_charge_dirty();
         }
         ImGui::SameLine();
@@ -3053,10 +3075,12 @@ void MasterboardApp::render_tab_regions_compare() {
         ImGui::SetNextItemWidth(140.0f);
         if (ImGui::BeginCombo("##DiffB", regs[diff_reg_b_].region.name.c_str())) {
             for (int i = 0; i < nr; ++i) {
+                ImGui::PushID(i);
                 if (ImGui::Selectable(regs[i].region.name.c_str(), i == diff_reg_b_)) {
                     diff_reg_b_ = i;
                     ++diff_scale_gen_;
                 }
+                ImGui::PopID();
             }
             ImGui::EndCombo();
         }
@@ -3066,10 +3090,12 @@ void MasterboardApp::render_tab_regions_compare() {
         ImGui::SetNextItemWidth(140.0f);
         if (ImGui::BeginCombo("##DiffA", regs[diff_reg_a_].region.name.c_str())) {
             for (int i = 0; i < nr; ++i) {
+                ImGui::PushID(i);
                 if (ImGui::Selectable(regs[i].region.name.c_str(), i == diff_reg_a_)) {
                     diff_reg_a_ = i;
                     ++diff_scale_gen_;
                 }
+                ImGui::PopID();
             }
             ImGui::EndCombo();
         }
@@ -3724,7 +3750,9 @@ void MasterboardApp::render_tab_always_dead() {
         clipper.Begin(static_cast<int>(filtered_dead_indices_.size()));
         while (clipper.Step()) {
             for (int row_i = clipper.DisplayStart; row_i < clipper.DisplayEnd; ++row_i) {
-                const auto& dp = dead[filtered_dead_indices_[row_i]];
+                const int di = filtered_dead_indices_[row_i];
+                if (di < 0 || di >= static_cast<int>(dead.size())) continue;
+                const auto& dp = dead[static_cast<size_t>(di)];
                 ImGui::PushID(dp.pix_id);
                 ImGui::TableNextRow();
 
@@ -3908,11 +3936,13 @@ void MasterboardApp::render_tab_profiles() {
             ++hist_scale_gen_;
         }
         for (int i = 0; i < nr; ++i) {
+            ImGui::PushID(i);
             if (ImGui::Selectable(cached_reg_bundle_.regions[i].region.name.c_str(),
                                   multi_q_target_region_ == i)) {
                 multi_q_target_region_ = i;
                 ++hist_scale_gen_;
             }
+            ImGui::PopID();
         }
         ImGui::EndCombo();
     }
@@ -4484,7 +4514,7 @@ void MasterboardApp::render_tab_publication_export() {
 void MasterboardApp::render_tab_export_root() {
     if (dirty_macro_) {
         root_macro_preview_ = dataset_.generate_root_macro(
-            cached_eff_charges_, visible_regions(), pinned_pixels_, data_mode_, include_zero_);
+            build_effective_charge_indices(), visible_regions(), pinned_pixels_, data_mode_, include_zero_);
         dirty_macro_ = false;
     }
 

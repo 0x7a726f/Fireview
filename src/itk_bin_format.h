@@ -105,6 +105,7 @@ static inline int itk_validate_header(const ITKBinHeader* hdr, uint64_t actual_f
     if (std::memcmp(hdr->magic, ITK_BIN_MAGIC, 8) != 0) return 0;
     if (hdr->n_cols == 0u || hdr->n_rows == 0u || hdr->n_charges == 0u) return 0;
     if (hdr->n_cols > 4096u || hdr->n_rows > 4096u || hdr->n_charges > 100000u) return 0;
+    if (hdr->total_dead_pixels > itk_total_pixels(hdr->n_cols, hdr->n_rows)) return 0;
     if (actual_file_size != itk_total_file_size(hdr->n_cols, hdr->n_rows, hdr->n_charges)) return 0;
     return 1;
 }

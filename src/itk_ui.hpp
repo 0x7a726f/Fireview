@@ -21,6 +21,7 @@ struct PlatformHooks {
     std::function<void(const std::string& folder_path)> open_folder;
     std::function<ImTextureID(const uint32_t* rgba, int width, int height)> upload_chip_texture;
     std::function<bool(const ITKDataset& ds)> gpu_upload_dataset;
+    std::function<void()> gpu_release_dataset;
     std::function<bool(int layer, int charge_idx, DataMode mode, ColormapId cmap,
                        bool include_zero, bool swap_axes, bool fixed_scale, bool dark_mode,
                        ImTextureID& out_tex, int& out_w, int& out_h,
@@ -148,7 +149,7 @@ private:
     MapLayer map_layer_ = MapLayer::ToT;
     MapTool map_tool_ = MapTool::DrawRegion;
     ColormapId colormap_ = ColormapId::Viridis;
-    bool swap_axes_ = false;          // false => X=Row[0..383], Y=Col[0..399]
+    bool swap_axes_ = true;           // true => X=Col[0..399], Y=Row[0..383] (horizontal default)
     bool fixed_scale_ = true;         // true => 0..15 BC fixed scale for ToT layer
     bool show_dead_overlay_ = false;  // Overlay always-dead markers on ToT / LeastCharge layers
     bool show_dead_labels_ = false;   // Coordinate callouts for dead pixels (auto ON when N <= 40)
@@ -157,9 +158,9 @@ private:
 
     // Viewport in data coordinates [0..dim_x] x [0..dim_y]
     double view_x0_ = 0.0;
-    double view_x1_ = 384.0;
+    double view_x1_ = 400.0;
     double view_y0_ = 0.0;
-    double view_y1_ = 400.0;
+    double view_y1_ = 384.0;
 
     // Interactive map drag, pan, right-click context & hover state
     bool is_dragging_box_ = false;
@@ -268,6 +269,7 @@ private:
     double last_gpu_ms_ = 0.0;
 
     std::vector<int> cached_eff_charges_;
+    std::vector<int> cached_wc_charges_;
     DetailedChargeStats cached_chip_summary_;
     RegionResult cached_whole_chip_;
     RegionCompareBundle cached_reg_bundle_;

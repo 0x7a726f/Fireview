@@ -393,8 +393,8 @@ std::string parse_cli_file_arg(int argc, char** argv) {
             std::string low = arg;
             std::transform(low.begin(), low.end(), low.begin(),
                            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            if (low.size() >= 5 && (low.rfind(".root") == low.size() - 5 ||
-                                    low.rfind(".itkbin") == low.size() - 7)) {
+            if ((low.size() >= 5 && low.rfind(".root") == low.size() - 5) ||
+                (low.size() >= 7 && low.rfind(".itkbin") == low.size() - 7)) {
                 return arg;
             }
         }
@@ -520,6 +520,9 @@ int main(int argc, char** argv) {
         hooks.gpu_upload_dataset = [](const itk::ITKDataset& ds) -> bool {
             return g_gpuEngine.upload_dataset(ds);
         };
+        hooks.gpu_release_dataset = []() {
+            g_gpuEngine.release_dataset();
+        };
         hooks.gpu_render_chip_map = [](int layer, int charge_idx, itk::DataMode mode,
                                        itk::ColormapId cmap, bool include_zero, bool swap_axes,
                                        bool fixed_scale, bool dark_mode,
@@ -580,9 +583,11 @@ int main(int argc, char** argv) {
 
         if (g_resizeWidth != 0 && g_resizeHeight != 0) {
             CleanupRenderTarget();
-            g_pSwapChain->ResizeBuffers(0, g_resizeWidth, g_resizeHeight, DXGI_FORMAT_UNKNOWN, 0);
+            HRESULT rhr = g_pSwapChain->ResizeBuffers(0, g_resizeWidth, g_resizeHeight, DXGI_FORMAT_UNKNOWN, 0);
             g_resizeWidth = g_resizeHeight = 0;
-            CreateRenderTarget();
+            if (SUCCEEDED(rhr)) {
+                CreateRenderTarget();
+            }
         }
 
         auto now = std::chrono::steady_clock::now();
@@ -602,9 +607,11 @@ int main(int argc, char** argv) {
         const float clear_light[4] = {0.937f, 0.937f, 0.937f, 1.0f}; // #EFEFEF Lab Light
         const float* clear_col = app.is_dark_mode() ? clear_dark : clear_light;
 
-        g_pd3dDeviceContext->OMSetRenderTargets(1, &g_mainRenderTargetView, nullptr);
-        g_pd3dDeviceContext->ClearRenderTargetView(g_mainRenderTargetView, clear_col);
-        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        if (g_mainRenderTargetView) {
+            g_pd3dDeviceContext->OMSetRenderTargets(1, &g_mainRenderTargetView, nullptr);
+            g_pd3dDeviceContext->ClearRenderTargetView(g_mainRenderTargetView, clear_col);
+            ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        }
 
         HRESULT hr = g_pSwapChain->Present(1, 0); // VSync
         g_swapChainOccluded = (hr == DXGI_STATUS_OCCLUDED);

@@ -320,6 +320,10 @@ bool decode_vector_branch_baskets(const uint8_t* file_data,
             err_msg = per_errs[bi].empty() ? "Failed to decode TBasket." : per_errs[bi];
             return false;
         }
+        if (per_vals[bi].size() > static_cast<size_t>((std::numeric_limits<uint32_t>::max)()) - total_vals) {
+            err_msg = "Corrupt ROOT TBasket: total branch elements exceed 32-bit offset capacity.";
+            return false;
+        }
         total_vals += per_vals[bi].size();
     }
 
@@ -599,7 +603,7 @@ bool extract_root_builtin(const std::string& root_path,
             if (len > lmax) lmax = len;
             for (uint32_t i = 0; i < static_cast<uint32_t>(len); ++i) {
                 const double q = q_vals[q0 + i];
-                if (!std::isfinite(q)) continue;
+                if (!std::isfinite(q) || std::fabs(q) > 1.0e12) continue;
                 const int64_t key = quantize_charge_key(q);
                 // O(1) fast path: pixel charge grids repeat identically across pixels
                 if (i < lq.size() && lq[i].first == key) continue;
@@ -637,9 +641,22 @@ bool extract_root_builtin(const std::string& root_path,
     std::vector<double> unique_charges;
     unique_charges.reserve(q_map.size());
     for (const auto& kv : q_map) {
-        if (unique_charges.empty() || std::fabs(kv.second - unique_charges.back()) > kChargeMergeTol) {
-            unique_charges.push_back(kv.second);
+        unique_charges.push_back(kv.second);
+    }
+    std::sort(unique_charges.begin(), unique_charges.end());
+    {
+        std::vector<double> dedup;
+        dedup.reserve(unique_charges.size());
+        for (double q : unique_charges) {
+            if (dedup.empty() || std::fabs(q - dedup.back()) > kChargeMergeTol) {
+                dedup.push_back(q);
+            }
         }
+        unique_charges.swap(dedup);
+    }
+    if (unique_charges.size() > 100000u) {
+        err_msg = "Corrupt ROOT file: unique charge step count exceeds safety limit (100,000).";
+        return false;
     }
 
     const uint32_t n_cols = ITK_DEFAULT_COLS;
@@ -699,11 +716,10 @@ bool extract_root_builtin(const std::string& root_path,
                 const uint32_t t0 = t_offs[e], t1 = t_offs[e + 1];
                 const size_t n_pts = (std::min)(static_cast<size_t>(q1 - q0), static_cast<size_t>(t1 - t0));
 
-                bool has_pos = false;
-                double min_pos_q = std::numeric_limits<double>::infinity();
                 for (size_t i = 0; i < n_pts; ++i) {
                     const double q = q_vals[q0 + i];
                     const double t = t_vals[t0 + i];
+                    if (!std::isfinite(q) || std::fabs(q) > 1.0e12) continue;
                     // O(1) fast path when charge grid aligns directly with unique_charges[i]
                     int k = -1;
                     if (i < n_charges && std::fabs(unique_charges[i] - q) <= kChargeMergeTol) {
@@ -713,11 +729,17 @@ bool extract_root_builtin(const std::string& root_path,
                     }
                     if (k < 0) continue;
                     prow[static_cast<size_t>(k)] = static_cast<float>(t);
-                    if (std::isfinite(t) && t > 0.0) {
+                }
+
+                // Derive has_pos and least_charge from final deduplicated prow values
+                bool has_pos = false;
+                double min_pos_q = std::numeric_limits<double>::infinity();
+                for (uint32_t k = 0; k < n_charges; ++k) {
+                    const float rv = prow[k];
+                    if (std::isfinite(rv) && rv > 0.0f) {
                         has_pos = true;
-                        if (unique_charges[static_cast<size_t>(k)] < min_pos_q) {
-                            min_pos_q = unique_charges[static_cast<size_t>(k)];
-                        }
+                        min_pos_q = unique_charges[static_cast<size_t>(k)];
+                        break;
                     }
                 }
 

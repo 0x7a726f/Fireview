@@ -4,6 +4,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
+#include <exception>
 #include <functional>
 #include <mutex>
 #include <thread>
@@ -12,7 +13,8 @@
 namespace itk {
 
 // Lightweight persistent C++17 worker thread pool for parallel_for workloads.
-// Safe against nested calls (nested parallel_for executes inline on the calling thread).
+// Safe against nested calls (nested parallel_for executes inline on the calling thread)
+// and fully exception-safe (propagates the first thrown exception after joining all workers).
 class ThreadPool {
 public:
     static ThreadPool& instance() {
@@ -49,13 +51,24 @@ public:
         const size_t chunk = (std::max)(min_chunk, (total + num_tasks * 4u - 1u) / (num_tasks * 4u));
         const size_t workers_to_wake = num_tasks - 1u;
 
+        std::mutex ex_mtx;
+        std::exception_ptr first_ex = nullptr;
+
         std::function<void()> task = [&]() {
-            for (;;) {
-                const size_t start = next_idx.fetch_add(chunk, std::memory_order_relaxed);
-                if (start >= end) break;
-                const size_t stop = (std::min)(start + chunk, end);
-                for (size_t i = start; i < stop; ++i) {
-                    fn(i);
+            try {
+                for (;;) {
+                    const size_t start = next_idx.fetch_add(chunk, std::memory_order_relaxed);
+                    if (start >= end) break;
+                    const size_t stop = (std::min)(start + chunk, end);
+                    for (size_t i = start; i < stop; ++i) {
+                        fn(i);
+                    }
+                }
+            } catch (...) {
+                next_idx.store(end, std::memory_order_relaxed);
+                std::lock_guard<std::mutex> ex_lk(ex_mtx);
+                if (!first_ex) {
+                    first_ex = std::current_exception();
                 }
             }
         };
@@ -69,13 +82,19 @@ public:
         }
         cv_work_.notify_all();
 
-        // Calling thread participates directly as worker 0
+        // Calling thread participates directly as worker 0 (exception-safe via task's catch block)
         task();
 
-        // Wait until all awakened worker threads finish their slices
-        std::unique_lock<std::mutex> lk(mtx_);
-        cv_done_.wait(lk, [&]() { return pending_workers_.load(std::memory_order_acquire) == 0u; });
-        current_task_ = nullptr;
+        // Always wait until all awakened worker threads finish before destroying stack state
+        {
+            std::unique_lock<std::mutex> lk(mtx_);
+            cv_done_.wait(lk, [&]() { return pending_workers_.load(std::memory_order_acquire) == 0u; });
+            current_task_ = nullptr;
+        }
+
+        if (first_ex) {
+            std::rethrow_exception(first_ex);
+        }
     }
 
 private:
@@ -133,7 +152,11 @@ private:
                 }
             }
             if (claimed && task_ptr) {
-                (*task_ptr)();
+                try {
+                    (*task_ptr)();
+                } catch (...) {
+                    // Already captured inside task; guard against unexpected noexcept violation
+                }
                 if (pending_workers_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
                     std::lock_guard<std::mutex> lk(mtx_);
                     cv_done_.notify_one();
