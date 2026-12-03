@@ -234,6 +234,7 @@ private:
     // Profiles & Always-Dead state
     bool overlay_regions_profiles_ = true;
     int multi_q_target_region_ = -1; // -1 = Whole Chip, >=0 = region index
+    bool multi_q_split_panels_ = true; // Stacked mini-panels with linked X/Y axes
     char dead_filter_buf_[64] = "";
     std::vector<int> filtered_dead_indices_;
     bool dirty_dead_filter_ = true;

@@ -39,7 +39,7 @@ inline const PubDiagramMeta& get_pub_diagram_meta(PubDiagramId id) {
         {PubDiagramId::MeanToTvsCharge,     "Mean ToT vs Injected Charge (Regions)",  "04_mean_tot_vs_charge",    "Regions",     "Empirical Mean ToT across all charges for visible regions with +/-1 sigma error bars (no fits)."},
         {PubDiagramId::DeltaToTvsCharge,    "Delta <ToT> Difference (Region B - A)",  "05_delta_tot_vs_charge",   "Regions",     "Empirical section difference Delta<ToT> = Mean(B) - Mean(A) vs charge with unobstructed legend."},
         {PubDiagramId::RegionToTDist,       "ToT Distributions (0.1 BC) - Regions",   "06_region_tot_dist",       "Histograms",  "Overlaid 0.1-BC step histograms comparing visible regions at the selected charge."},
-        {PubDiagramId::MultiChargeToTDist,  "Multi-Charge ToT Distributions (0.1 BC)","07_multicharge_tot_dist",  "Histograms",  "Overlaid 0.1-BC ToT distributions across selected specific charges."},
+        {PubDiagramId::MultiChargeToTDist,  "Multi-Charge ToT Distributions (0.1 BC)","07_multicharge_tot_dist",  "Histograms",  "Small-multiple 0.1-BC ToT distributions across selected charges with shared X/Y axes (or overlaid)."},
         {PubDiagramId::PixelVsRegionTraces, "Specific Pixel(s) vs Region Traces",     "08_pixel_vs_region",       "Pixels",      "Pinned pixel empirical ToT vs charge traces overlaid on visible region / chip averages (no fits)."},
         {PubDiagramId::RowAverageProfile,   "1D Row Average Profile (384 Rows)",      "09_row_average_profile",   "Profiles",    "Row-averaged ToT across all 384 rows at the selected charge."},
         {PubDiagramId::ColAverageProfile,   "1D Column Average Profile (400 Cols)",   "10_col_average_profile",   "Profiles",    "Column-averaged ToT across all 400 columns at the selected charge."},
@@ -75,6 +75,7 @@ struct PubExportConfig {
     bool show_dead_labels = true;               // Draw (col,row) labels on Always-Dead map when N <= 40
     bool show_sigma_bars = true;                // Show +/-1 sigma error bars on Mean ToT vs Charge
     bool hist_as_density = true;                // Probability density vs raw counts on histograms
+    bool multicharge_split_panels = true;       // Split Multi-Charge ToT into stacked mini-panels with identical X/Y axes
     bool show_col250_guide = true;              // Dashed vertical reference line at Col 250 on column profile
 };
 

@@ -3946,6 +3946,11 @@ void MasterboardApp::render_tab_profiles() {
         }
         ImGui::EndCombo();
     }
+    ImGui::SameLine(0.0f, 12.0f);
+    if (ImGui::Checkbox("Split Panels (Same Axes)", &multi_q_split_panels_)) {
+        ++hist_scale_gen_;
+    }
+    draw_help_tooltip("Stack each charge in its own mini-panel with locked identical X and Y axes to visualize distribution shift.");
 
     const RegionResult& src = (multi_q_target_region_ < 0)
                                   ? cached_whole_chip_
@@ -3966,14 +3971,62 @@ void MasterboardApp::render_tab_profiles() {
         mq_ymax = compute_robust_hist_ymax(mq_bins, hist_as_density_ ? 0.5 : 10.0);
     }
 
-    if (ImPlot::BeginPlot("Multi-Charge ToT Distributions (0.1 BC Bins)", ImVec2(-1.0f, 210.0f))) {
+    const int n_mq = static_cast<int>(src.at_charges.size());
+    if (multi_q_split_panels_ && n_mq > 1) {
+        const float strip_h = 84.0f;
+        const float sub_h = (std::max)(210.0f, strip_h * static_cast<float>(n_mq) + 28.0f);
+        if (ImPlot::BeginSubplots("##MultiQSubplots", n_mq, 1, ImVec2(-1.0f, sub_h),
+                                  ImPlotSubplotFlags_LinkAllX | ImPlotSubplotFlags_LinkAllY |
+                                      ImPlotSubplotFlags_NoTitle)) {
+            const auto& xs = hist_bin_edges();
+            for (int k = 0; k < n_mq; ++k) {
+                const auto& dcs = src.at_charges[k];
+                const bool is_bottom = (k == n_mq - 1);
+                std::string pid = "##mqsub" + std::to_string(k);
+                ImPlotFlags pflags = ImPlotFlags_NoTitle;
+                if (ImPlot::BeginPlot(pid.c_str(), ImVec2(), pflags)) {
+                    ImPlotAxisFlags xflags = is_bottom ? ImPlotAxisFlags_None : ImPlotAxisFlags_NoTickLabels;
+                    ImPlot::SetupAxes(is_bottom ? "ToT [BC]" : nullptr,
+                                      hist_as_density_ ? "Density" : "Count", xflags, ImPlotAxisFlags_None);
+                    ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, 16.0, plot_cond);
+                    ImPlot::SetupAxisLimits(ImAxis_Y1, 0.0, mq_ymax, mq_y_cond);
+                    const bool peak_right = dcs.summary.has_value && dcs.summary.mean >= 8.5;
+                    ImPlot::SetupLegend(peak_right ? ImPlotLocation_NorthWest : ImPlotLocation_NorthEast,
+                                        ImPlotLegendFlags_None);
+
+                    const float* c = kRegionPalette[k % kRegionPaletteCount];
+                    ImVec4 col = to_imvec4(c, 1.0f);
+                    ImPlotSpec hspec;
+                    hspec.LineColor = col;
+                    hspec.LineWeight = 1.6f;
+                    hspec.FillColor = col;
+                    hspec.FillAlpha = 0.20f;
+                    hspec.Flags = ImPlotStairsFlags_Shaded;
+                    std::string lbl = "Q = " + format_charge(dcs.summary.charge) + "##mqs" + std::to_string(k);
+                    if (hist_as_density_ && static_cast<int>(dcs.hist_density.size()) == HIST_BINS) {
+                        std::vector<double> vals(HIST_BINS + 1);
+                        std::copy(dcs.hist_density.begin(), dcs.hist_density.end(), vals.begin());
+                        vals[HIST_BINS] = dcs.hist_density.back();
+                        ImPlot::PlotStairs(lbl.c_str(), xs.data(), vals.data(), HIST_BINS + 1, hspec);
+                    } else if (static_cast<int>(dcs.hist_counts.size()) == HIST_BINS) {
+                        std::vector<double> cnts(HIST_BINS + 1);
+                        for (int b = 0; b < HIST_BINS; ++b) cnts[b] = static_cast<double>(dcs.hist_counts[b]);
+                        cnts[HIST_BINS] = cnts[HIST_BINS - 1];
+                        ImPlot::PlotStairs(lbl.c_str(), xs.data(), cnts.data(), HIST_BINS + 1, hspec);
+                    }
+                    ImPlot::EndPlot();
+                }
+            }
+            ImPlot::EndSubplots();
+        }
+    } else if (ImPlot::BeginPlot("Multi-Charge ToT Distributions (0.1 BC Bins)", ImVec2(-1.0f, 210.0f))) {
         ImPlot::SetupAxes("ToT [BC]", hist_as_density_ ? "Density [1/BC]" : "Count");
         ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, 16.0, plot_cond);
         ImPlot::SetupAxisLimits(ImAxis_Y1, 0.0, mq_ymax, mq_y_cond);
         ImPlot::SetupLegend(ImPlotLocation_NorthEast, ImPlotLegendFlags_None);
 
         const auto& xs = hist_bin_edges();
-        for (int k = 0; k < static_cast<int>(src.at_charges.size()); ++k) {
+        for (int k = 0; k < n_mq; ++k) {
             const auto& dcs = src.at_charges[k];
             const float* c = kRegionPalette[k % kRegionPaletteCount];
             ImVec4 col = to_imvec4(c, 1.0f);
@@ -4374,6 +4427,8 @@ void MasterboardApp::render_tab_publication_export() {
         draw_help_tooltip("Draw dashed vertical reference marker at Column 250 on the 1D Column Average profile.");
         ImGui::Checkbox("Density-Normalized Histograms", &pub_cfg_.hist_as_density);
         draw_help_tooltip("Normalize 0.1-BC ToT histograms to probability density instead of raw pixel counts.");
+        ImGui::Checkbox("Split Multi-Charge Panels (Same Axes)", &pub_cfg_.multicharge_split_panels);
+        draw_help_tooltip("Render Multi-Charge ToT Distributions as stacked mini-panels sharing identical X and Y axes.");
 
         ImGui::EndTable();
     }

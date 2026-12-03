@@ -38,10 +38,10 @@ build\Fireview.exe
 ### Windows release package
 
 ```bat
-package_release.bat v1.4.1
+package_release.bat v1.4.2
 ```
 
-This creates `dist\Fireview_v1.4.1_win64.zip`.
+This creates `dist\Fireview_v1.4.2_win64.zip`.
 
 ### CMake
 

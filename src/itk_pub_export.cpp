@@ -2456,26 +2456,147 @@ void render_multicharge_tot_dist(PubCanvas& cv, const ITKDataset& ds,
                       cfg.stats_outside ? (lay.stats_x + lay.stats_w) : (lay.frame.x + lay.frame.w),
                       "Multi-Charge ToT Distributions");
 
-    const TickSpec xt = compute_nice_ticks(HIST_MIN, HIST_MAX, 8, false);
-    const TickSpec yt = compute_nice_ticks(0.0, lay.frame.ymax, 6, !cfg.hist_as_density);
-    draw_axis_frame(cv, lay.frame, xt, yt, "ToT [25 ns BC]",
-                    cfg.hist_as_density ? "Probability Density [1 / BC]" : "Pixels / 0.1 BC",
-                    true);
-
+    const std::string y_title = cfg.hist_as_density ? "Probability Density [1 / BC]" : "Pixels / 0.1 BC";
     const double s = cv.scale();
-    cv.push_clip(lay.frame.x, lay.frame.y, lay.frame.w, lay.frame.h);
-    std::vector<LegendItem> leg;
-    for (size_t i = 0; i < at_q.size(); ++i) {
-        const ColorRGBA col = kPubPalette[i % 8];
-        draw_step_histogram(cv, lay.frame, series[i], n_show_bins, col, 2.3 * s, 24);
-        LegendItem li{};
-        li.label = "Q = " + fmt_charge_e(at_q[i].summary.charge);
-        li.color = col;
-        li.is_box = true;
-        leg.push_back(std::move(li));
+
+    if (cfg.multicharge_split_panels && at_q.size() > 1) {
+        // Small-multiple stacked panels sharing identical X (0..16 BC) and Y (0..shared_ymax) axes
+        // so the rightward ToT shift and broadening across injected charge Q is directly visible.
+        const int n_panels = static_cast<int>(at_q.size());
+        const double panel_gap = (n_panels <= 6 ? 12.0 : (n_panels <= 9 ? 8.0 : 5.0)) * s;
+        const double panel_h =
+            (lay.frame.h - panel_gap * static_cast<double>(n_panels - 1)) / static_cast<double>(n_panels);
+        const double shared_ymax = lay.frame.ymax;
+
+        const TickSpec xt = compute_nice_ticks(HIST_MIN, HIST_MAX, 8, false);
+        const int max_yticks = (panel_h < 95.0 * s) ? 2 : 3;
+        const TickSpec yt = compute_nice_ticks(0.0, shared_ymax, max_yticks, !cfg.hist_as_density);
+
+        const double y_fs = 20.0 * s * std::clamp(panel_h / (185.0 * s), 0.56, 0.85);
+        const double x_fs = 20.0 * s;
+        const double title_fs = 24.5 * s;
+        const double t_scale = std::clamp(panel_h / (180.0 * s), 0.55, 0.90);
+        const double maj_x_len = 10.0 * s * t_scale;
+        const double min_x_len = 5.0 * s * t_scale;
+        const double maj_y_len = 10.0 * s;
+        const double min_y_len = 5.0 * s;
+        const double frame_w = 1.9 * s;
+        const double maj_w = 1.5 * s;
+        const double min_w = 1.0 * s;
+        const double lbl_fs = std::clamp(panel_h * 0.135, 13.0 * s, 19.0 * s);
+        const double mean_fs = lbl_fs * 0.88;
+
+        for (int i = 0; i < n_panels; ++i) {
+            PlotFrame pf;
+            pf.x = lay.frame.x;
+            pf.y = lay.frame.y + static_cast<double>(i) * (panel_h + panel_gap);
+            pf.w = lay.frame.w;
+            pf.h = panel_h;
+            pf.xmin = HIST_MIN;
+            pf.xmax = HIST_MAX;
+            pf.ymin = 0.0;
+            pf.ymax = shared_ymax;
+
+            // Step histogram clipped inside mini-panel
+            const ColorRGBA col = kPubPalette[static_cast<size_t>(i) % 8u];
+            cv.push_clip(pf.x, pf.y, pf.w, pf.h);
+            draw_step_histogram(cv, pf, series[static_cast<size_t>(i)], n_show_bins, col, 2.2 * s, 36);
+
+            // Borderless ATLASStyle charge label placed opposite the distribution peak
+            const auto& sp = at_q[static_cast<size_t>(i)].summary;
+            const bool place_left = sp.has_value && sp.mean >= 8.5;
+            const std::string q_lbl = "Q = " + fmt_charge_e(sp.charge);
+            const std::string m_lbl =
+                (sp.has_value && panel_h >= 66.0 * s)
+                    ? ("  (Mean = " + fmt_fixed(sp.mean, 2) + " +/- " + fmt_fixed(sp.std_dev, 2) + " BC)")
+                    : "";
+            const double sw_w = 18.0 * s;
+            const double sw_h = std::min(11.0 * s, lbl_fs * 0.65);
+            const double q_w = estimate_text_width(q_lbl, lbl_fs, true);
+            const double m_w = m_lbl.empty() ? 0.0 : estimate_text_width(m_lbl, mean_fs, false);
+            const double total_w = sw_w + 8.0 * s + q_w + m_w;
+            const double inset_x = 16.0 * s;
+            const double cy = pf.y + std::clamp(panel_h * 0.24, lbl_fs * 0.85 + 4.0 * s, 26.0 * s);
+            const double sx0 = place_left ? (pf.x + inset_x) : (pf.x + pf.w - inset_x - total_w);
+
+            // Subtle white halo behind borderless label for guaranteed legibility
+            cv.fill_rect(sx0 - 5.0 * s, cy - lbl_fs * 0.68, total_w + 10.0 * s, lbl_fs * 1.36,
+                         kColWhite.with_alpha(228));
+            cv.fill_rect(sx0, cy - sw_h * 0.5, sw_w, sw_h, col.with_alpha(64));
+            cv.stroke_rect(sx0, cy - sw_h * 0.5, sw_w, sw_h, col, 1.8 * s);
+            cv.draw_text(sx0 + sw_w + 8.0 * s, cy, q_lbl, lbl_fs, kColBlack, AlignH::Left, AlignV::Middle, true);
+            if (!m_lbl.empty()) {
+                cv.draw_text(sx0 + sw_w + 8.0 * s + q_w, cy, m_lbl, mean_fs, kColTextMuted,
+                             AlignH::Left, AlignV::Middle, false);
+            }
+            cv.pop_clip();
+
+            // Inward major & minor X ticks on top & bottom borders of every mini-panel
+            const bool is_bottom = (i == n_panels - 1);
+            for (double vx : xt.minor) {
+                const double px = pf.tx(vx);
+                if (px < pf.x - 0.5 || px > pf.x + pf.w + 0.5) continue;
+                cv.draw_line(px, pf.y + pf.h, px, pf.y + pf.h - min_x_len, kColBlack, min_w);
+                cv.draw_line(px, pf.y,        px, pf.y + min_x_len,        kColBlack, min_w);
+            }
+            for (double vx : xt.major) {
+                const double px = pf.tx(vx);
+                if (px < pf.x - 0.5 || px > pf.x + pf.w + 0.5) continue;
+                cv.draw_line(px, pf.y + pf.h, px, pf.y + pf.h - maj_x_len, kColBlack, maj_w);
+                cv.draw_line(px, pf.y,        px, pf.y + maj_x_len,        kColBlack, maj_w);
+                if (is_bottom) {
+                    cv.draw_text(px, pf.y + pf.h + 14.0 * s, format_tick_label(vx, xt.step),
+                                 x_fs, kColBlack, AlignH::Center, AlignV::Top);
+                }
+            }
+
+            // Inward major & minor Y ticks on left & right borders of every mini-panel
+            for (double vy : yt.minor) {
+                const double py = pf.ty(vy);
+                if (py < pf.y - 0.5 || py > pf.y + pf.h + 0.5) continue;
+                cv.draw_line(pf.x,        py, pf.x + min_y_len,        py, kColBlack, min_w);
+                cv.draw_line(pf.x + pf.w, py, pf.x + pf.w - min_y_len, py, kColBlack, min_w);
+            }
+            for (double vy : yt.major) {
+                const double py = pf.ty(vy);
+                if (py < pf.y - 0.5 || py > pf.y + pf.h + 0.5) continue;
+                cv.draw_line(pf.x,        py, pf.x + maj_y_len,        py, kColBlack, maj_w);
+                cv.draw_line(pf.x + pf.w, py, pf.x + pf.w - maj_y_len, py, kColBlack, maj_w);
+                // Keep Y tick labels clear of the upper edge of the frame to prevent inter-panel crowding
+                if (py >= pf.y + y_fs * 0.45) {
+                    cv.draw_text(pf.x - 11.0 * s, py, format_tick_label(vy, yt.step),
+                                 y_fs, kColBlack, AlignH::Right, AlignV::Middle);
+                }
+            }
+
+            // Solid black ATLASStyle mini-panel frame
+            cv.stroke_rect(pf.x, pf.y, pf.w, pf.h, kColBlack, frame_w);
+        }
+
+        // Shared right-aligned X-axis title below bottom panel & shared top-aligned Y-axis title
+        cv.draw_text(lay.frame.x + lay.frame.w, lay.frame.y + lay.frame.h + 64.0 * s,
+                     "ToT [25 ns BC]", title_fs, kColBlack, AlignH::Right, AlignV::Middle);
+        cv.draw_text_rotated_ccw90(lay.frame.x - 90.0 * s, lay.frame.y, y_title, title_fs, kColBlack,
+                                   AlignH::Right, AlignV::Middle);
+    } else {
+        const TickSpec xt = compute_nice_ticks(HIST_MIN, HIST_MAX, 8, false);
+        const TickSpec yt = compute_nice_ticks(0.0, lay.frame.ymax, 6, !cfg.hist_as_density);
+        draw_axis_frame(cv, lay.frame, xt, yt, "ToT [25 ns BC]", y_title, true);
+
+        cv.push_clip(lay.frame.x, lay.frame.y, lay.frame.w, lay.frame.h);
+        std::vector<LegendItem> leg;
+        for (size_t i = 0; i < at_q.size(); ++i) {
+            const ColorRGBA col = kPubPalette[i % 8];
+            draw_step_histogram(cv, lay.frame, series[i], n_show_bins, col, 2.3 * s, 24);
+            LegendItem li{};
+            li.label = "Q = " + fmt_charge_e(at_q[i].summary.charge);
+            li.color = col;
+            li.is_box = true;
+            leg.push_back(std::move(li));
+        }
+        cv.pop_clip();
+        draw_legend(cv, lay.frame, leg, LegendCorner::UpperRight, target.name);
     }
-    cv.pop_clip();
-    draw_legend(cv, lay.frame, leg, LegendCorner::UpperRight, target.name);
 
     if (cfg.stats_outside) {
         std::vector<StatsSection> secs;
@@ -3458,8 +3579,6 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
         oss << "    // [07] Multi-Charge ToT Distributions (0.1 BC)\n";
         oss << "    {\n";
         oss << "        TCanvas c(\"c07\", \"Multi-Charge ToT Dist\", W, H);\n";
-        oss << "        TLegend leg(0.60, 0.68, 0.90, 0.86);\n";
-        oss << "        leg.SetBorderSize(0); leg.SetFillStyle(0);\n";
         oss << "        double gmax = 0.0;\n";
         oss << "        for (size_t mi = 0; mi < multiHists.size(); ++mi) {\n";
         if (cfg.hist_as_density) {
@@ -3467,13 +3586,54 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
         }
         oss << "            gmax = std::max(gmax, multiHists[mi]->GetMaximum());\n";
         oss << "        }\n";
-        oss << "        for (size_t mi = 0; mi < multiHists.size(); ++mi) {\n";
-        oss << "            if (mi == 0 && gmax > 0.0) multiHists[mi]->SetMaximum(gmax * 1.25);\n";
-        oss << "            multiHists[mi]->SetLineColor(kColors[mi % 6]); multiHists[mi]->SetLineWidth(2);\n";
-        oss << "            multiHists[mi]->Draw(mi == 0 ? \"HIST\" : \"HIST SAME\");\n";
-        oss << "            leg.AddEntry(multiHists[mi], Form(\"Q = %.0f e-\", uCharges[multiQ[mi]]), \"l\");\n";
-        oss << "        }\n";
-        oss << "        leg.Draw(); DrawAtlasHeader(\"" << sub_str_all << "\");\n";
+        if (cfg.multicharge_split_panels) {
+            oss << "        const size_t nP = multiHists.size();\n";
+            oss << "        if (nP > 1) {\n";
+            oss << "            const double yTop = 0.90, yBot = 0.11, gap = 0.012;\n";
+            oss << "            const double ph = (yTop - yBot - gap * (nP - 1)) / (double)nP;\n";
+            oss << "            for (size_t mi = 0; mi < nP; ++mi) {\n";
+            oss << "                const double y2 = yTop - mi * (ph + gap);\n";
+            oss << "                const double y1 = y2 - ph;\n";
+            oss << "                const bool isBot = (mi + 1 == nP);\n";
+            oss << "                c.cd();\n";
+            oss << "                auto* pad = new TPad(Form(\"p07_%zu\", mi), \"\", 0.0, isBot ? 0.0 : y1, 1.0, y2);\n";
+            oss << "                pad->SetLeftMargin(0.14); pad->SetRightMargin(0.05);\n";
+            oss << "                pad->SetTopMargin(0.0); pad->SetBottomMargin(isBot ? (y1 / y2) : 0.0);\n";
+            oss << "                pad->SetGrid(0, 0); pad->SetTickx(1); pad->SetTicky(1); pad->Draw(); pad->cd();\n";
+            oss << "                auto* h = multiHists[mi];\n";
+            oss << "                h->SetMinimum(0.0); if (gmax > 0.0) h->SetMaximum(gmax * 1.18);\n";
+            oss << "                h->SetLineColor(kColors[mi % 6]); h->SetFillColorAlpha(kColors[mi % 6], 0.14); h->SetLineWidth(2);\n";
+            oss << "                h->GetYaxis()->SetNdivisions(303); h->GetYaxis()->SetTitle(\"\");\n";
+            oss << "                h->GetYaxis()->SetLabelSize(0.11);\n";
+            oss << "                if (!isBot) { h->GetXaxis()->SetLabelSize(0.0); h->GetXaxis()->SetTitle(\"\"); }\n";
+            oss << "                else { h->GetXaxis()->SetLabelSize(0.10); h->GetXaxis()->SetTitleSize(0.11); h->GetXaxis()->SetTitle(\"ToT [25 ns BC]\"); }\n";
+            oss << "                h->Draw(\"HIST\");\n";
+            oss << "                TLatex ql; ql.SetNDC(); ql.SetTextFont(62); ql.SetTextSize(0.13); ql.SetTextColor(kColors[mi % 6]);\n";
+            oss << "                const bool onLeft = (h->GetMean() >= 8.5);\n";
+            oss << "                ql.SetTextAlign(onLeft ? 13 : 33);\n";
+            oss << "                ql.DrawLatex(onLeft ? 0.17 : 0.92, 0.86, Form(\"Q = %.0f e-  (Mean %.2f BC)\", uCharges[multiQ[mi]], h->GetMean()));\n";
+            oss << "            }\n";
+            oss << "            c.cd();\n";
+            oss << "            TLatex yt; yt.SetNDC(); yt.SetTextFont(42); yt.SetTextSize(0.042); yt.SetTextAngle(90); yt.SetTextAlign(33);\n";
+            oss << "            yt.DrawLatex(0.045, 0.90, \"" << hist_y_title << "\");\n";
+            oss << "            DrawAtlasHeader(\"" << sub_str_all << "\");\n";
+            oss << "        } else if (nP == 1) {\n";
+            oss << "            if (gmax > 0.0) multiHists[0]->SetMaximum(gmax * 1.25);\n";
+            oss << "            multiHists[0]->SetLineColor(kColors[0]); multiHists[0]->SetLineWidth(2);\n";
+            oss << "            multiHists[0]->Draw(\"HIST\");\n";
+            oss << "            DrawAtlasHeader(\"" << sub_str_all << "\");\n";
+            oss << "        }\n";
+        } else {
+            oss << "        TLegend leg(0.60, 0.68, 0.90, 0.86);\n";
+            oss << "        leg.SetBorderSize(0); leg.SetFillStyle(0);\n";
+            oss << "        for (size_t mi = 0; mi < multiHists.size(); ++mi) {\n";
+            oss << "            if (mi == 0 && gmax > 0.0) multiHists[mi]->SetMaximum(gmax * 1.25);\n";
+            oss << "            multiHists[mi]->SetLineColor(kColors[mi % 6]); multiHists[mi]->SetLineWidth(2);\n";
+            oss << "            multiHists[mi]->Draw(mi == 0 ? \"HIST\" : \"HIST SAME\");\n";
+            oss << "            leg.AddEntry(multiHists[mi], Form(\"Q = %.0f e-\", uCharges[multiQ[mi]]), \"l\");\n";
+            oss << "        }\n";
+            oss << "        leg.Draw(); DrawAtlasHeader(\"" << sub_str_all << "\");\n";
+        }
         oss << "        c.SaveAs(\"07_multicharge_tot_dist_root.pdf\");\n";
         oss << "    }\n";
     }
