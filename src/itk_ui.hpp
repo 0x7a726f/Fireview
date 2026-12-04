@@ -5,9 +5,12 @@
 #include "itk_pub_export.hpp"
 #include "imgui.h"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace itk {
@@ -24,6 +27,7 @@ struct PlatformHooks {
     std::function<void()> gpu_release_dataset;
     std::function<bool(int layer, int charge_idx, DataMode mode, ColormapId cmap,
                        bool include_zero, bool swap_axes, bool fixed_scale, bool dark_mode,
+                       int ref_col,
                        ImTextureID& out_tex, int& out_w, int& out_h,
                        float& out_vmin, float& out_vmax, double& out_ms)> gpu_render_chip_map;
     std::string gpu_label;
@@ -72,6 +76,9 @@ private:
     std::vector<RegionDef> visible_regions() const;
     int find_nearest_charge_idx(double target_charge) const;
     int find_region_index_by_id(int id) const;
+    int find_vis_region_index_by_id(int id) const;
+    void resolve_diff_pair_indices(int& out_a, int& out_b) const;
+    void wait_for_pub_export();
     void init_default_charges_and_regions();
     void reset_map_view();
     void zoom_to_region(const RegionDef& reg);
@@ -153,6 +160,8 @@ private:
     bool fixed_scale_ = true;         // true => 0..15 BC fixed scale for ToT layer
     bool show_dead_overlay_ = false;  // Overlay always-dead markers on ToT / LeastCharge layers
     bool show_dead_labels_ = false;   // Coordinate callouts for dead pixels (auto ON when N <= 40)
+    bool show_ref_col_ = false;       // Optional vertical reference column guide (default OFF)
+    int  ref_col_ = 250;              // Column index when show_ref_col_ is enabled
     float tex_vmin_ = 0.0f;
     float tex_vmax_ = 15.0f;
 
@@ -213,8 +222,8 @@ private:
     // Chart display options
     bool show_sigma_band_ = true;
     bool hist_as_density_ = true;
-    int diff_reg_a_ = 0;
-    int diff_reg_b_ = 1;
+    int diff_reg_a_id_ = -1;
+    int diff_reg_b_id_ = -1;
     int plot_reset_gen_ = 1;
     int applied_plot_gen_[4] = {0, 0, 0, 0};
     int hist_scale_gen_ = 1;
@@ -233,7 +242,7 @@ private:
 
     // Profiles & Always-Dead state
     bool overlay_regions_profiles_ = true;
-    int multi_q_target_region_ = -1; // -1 = Whole Chip, >=0 = region index
+    int multi_q_target_reg_id_ = -1; // -1 = Whole Chip, >=0 = region id
     bool multi_q_split_panels_ = true; // Stacked mini-panels with linked X/Y axes
     char dead_filter_buf_[64] = "";
     std::vector<int> filtered_dead_indices_;
@@ -241,6 +250,8 @@ private:
     std::vector<double> dead_per_col_;
     std::vector<double> dead_per_row_;
     bool dirty_dead_hist_ = true;
+    std::vector<int> cached_all_reg_dead_;
+    bool dirty_reg_dead_ = true;
 
     // Export / CERN ROOT macro state
     std::string root_macro_preview_;
@@ -258,6 +269,12 @@ private:
     bool has_pub_result_ = false;
     PubExportResult last_pub_result_;
     std::string last_pub_output_dir_;
+    std::thread pub_export_thread_;
+    std::atomic<bool> pub_export_running_{false};
+    std::atomic<bool> pub_export_done_{false};
+    std::mutex pub_export_mtx_;
+    PubExportResult pending_pub_result_;
+    std::string pending_pub_out_dir_;
 
     // Lazy compute caches
     bool dirty_texture_ = true;

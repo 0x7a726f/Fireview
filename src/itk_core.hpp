@@ -46,16 +46,22 @@ struct ChargeStatPoint {
     double median = 0.0;
     double min_val = 0.0;
     double max_val = 0.0;
+    int valid_count = 0;          // pixels included in mean/std/median
     int active_count = 0;
     int zero_count = 0;
+    int negative_count = 0;       // finite values < 0 (excluded from stats)
     int missing_count = 0;
-    double hit_eff_pct = 0.0;
+    double hit_eff_pct = 0.0;     // total active pixel fraction: 100 * active_count / n_pixels
+    double present_active_pct = 0.0; // active fraction among non-NaN entries: 100 * active / present
 };
 
 struct DetailedChargeStats {
     ChargeStatPoint summary;
     std::vector<int> hist_counts;      // size HIST_BINS (160)
     std::vector<double> hist_density;  // size HIST_BINS (160), probability density [1 / BC] (integral = 1 with dx = 0.1)
+    int hist_underflow = 0;
+    int hist_overflow = 0;
+    int hist_in_range = 0;
     std::vector<double> row_means;     // size (row_max - row_min + 1), NaN if empty
     std::vector<double> col_means;     // size (col_max - col_min + 1), NaN if empty
 };
@@ -79,6 +85,8 @@ struct PairwiseDiff {
     double mean_a = 0.0;
     double mean_b = 0.0;
     double delta = 0.0;       // mean_b - mean_a
+    bool delta_se_valid = false;
+    double delta_se = 0.0;    // sqrt(s_a^2 / N_a + s_b^2 / N_b)
     bool ratio_valid = false;
     double ratio = 0.0;       // mean_b / mean_a
     double pct_offset = 0.0;  // (mean_b / mean_a - 1.0) * 100.0

@@ -162,6 +162,70 @@ bool ensure_directory(const std::string& p) {
 #endif
 }
 
+bool is_dir_writable(const std::string& dir) {
+    if (!ensure_directory(dir)) return false;
+#ifdef _WIN32
+    const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+#else
+    const unsigned long pid = static_cast<unsigned long>(::getpid());
+#endif
+    const std::string probe = path_join(dir, ".fireview_write_test_" + std::to_string(pid) + ".tmp");
+    {
+        std::ofstream ofs(probe.c_str(), std::ios::binary | std::ios::trunc);
+        if (!ofs) return false;
+        ofs.put('1');
+        if (!ofs.good()) {
+            ofs.close();
+            std::remove(probe.c_str());
+            return false;
+        }
+    }
+    std::remove(probe.c_str());
+    return true;
+}
+
+std::string resolve_writable_cache_dir(const std::string& app_dir) {
+    std::vector<std::string> candidates;
+    candidates.push_back(path_join(app_dir, ".itk_cache"));
+#ifdef _WIN32
+    char env_buf[4096];
+    DWORD len = GetEnvironmentVariableA("LOCALAPPDATA", env_buf, static_cast<DWORD>(sizeof(env_buf)));
+    if (len > 0 && len < sizeof(env_buf)) {
+        candidates.push_back(path_join(path_join(std::string(env_buf, len), "Fireview"), "cache"));
+    }
+    len = GetTempPathA(static_cast<DWORD>(sizeof(env_buf)), env_buf);
+    if (len > 0 && len < sizeof(env_buf)) {
+        candidates.push_back(path_join(std::string(env_buf, len), "Fireview_cache"));
+    }
+#else
+    if (const char* xdg = std::getenv("XDG_CACHE_HOME")) {
+        if (*xdg) candidates.push_back(path_join(xdg, "fireview"));
+    }
+    if (const char* home = std::getenv("HOME")) {
+        if (*home) candidates.push_back(path_join(path_join(home, ".cache"), "fireview"));
+    }
+    candidates.push_back("/tmp/fireview_cache");
+#endif
+    for (const auto& c : candidates) {
+        if (is_dir_writable(c)) return c;
+    }
+    return {};
+}
+
+uint32_t fnv1a_path_hash32(const std::string& path) {
+#ifdef _WIN32
+    const std::string norm = to_lower_ascii(path);
+#else
+    const std::string& norm = path;
+#endif
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : norm) {
+        h ^= static_cast<uint64_t>(c);
+        h *= 1099511628211ULL;
+    }
+    return static_cast<uint32_t>((h >> 32) ^ (h & 0xFFFFFFFFULL));
+}
+
 bool stat_file_meta(const std::string& p, uint64_t& out_size, int64_t& out_mtime_sec) {
 #ifdef _WIN32
     WIN32_FILE_ATTRIBUTE_DATA fad{};
@@ -541,8 +605,10 @@ bool extract_root_in_process(const std::string& root_path, const std::string& ou
         while (reader.Next()) {
             const auto& cvec = *charges_val;
             const size_t len = cvec.size();
-            if (len < min_vec_len) min_vec_len = len;
-            if (len > max_vec_len) max_vec_len = len;
+            if (len > 0) {
+                if (len < min_vec_len) min_vec_len = len;
+                if (len > max_vec_len) max_vec_len = len;
+            }
             for (size_t i = 0; i < len; ++i) {
                 const double q = cvec[i];
                 if (!std::isfinite(q)) continue;
@@ -568,6 +634,9 @@ bool extract_root_in_process(const std::string& root_path, const std::string& ou
     }
 
     const uint32_t n_charges = static_cast<uint32_t>(unique_charges.size());
+    if (min_vec_len == (std::numeric_limits<size_t>::max)()) {
+        min_vec_len = n_charges;
+    }
     const uint32_t flags =
         (min_vec_len != n_charges || max_vec_len != n_charges) ? ITK_FLAG_PLATEAU_COMPRESSED : 0u;
 
@@ -662,17 +731,12 @@ bool extract_root_in_process(const std::string& root_path, const std::string& ou
             dead_mask[pix] = 0u;
             least_charge[pix] = first_pos_charge;
 
-            size_t ptr = 0;
+            // Derive ZOH directly from final deduplicated tot_raw slice (bit-identical to built-in reader)
             float last_tot = 0.0f;
             for (uint32_t k = 0; k < n_charges; ++k) {
-                const double target_q = unique_charges[k];
-                while (ptr < len && q_ptr[ptr] < target_q - kRootChargeTol) {
-                    last_tot = static_cast<float>(t_ptr[ptr]);
-                    ++ptr;
-                }
-                if (ptr < len && std::fabs(q_ptr[ptr] - target_q) <= kRootChargeTol) {
-                    last_tot = static_cast<float>(t_ptr[ptr]);
-                    ++ptr;
+                const float rv = tot_raw[static_cast<size_t>(k) * static_cast<size_t>(total_pixels) + pix];
+                if (std::isfinite(rv) && rv >= 0.0f) {
+                    last_tot = rv;
                 }
                 tot_zoh[static_cast<size_t>(k) * static_cast<size_t>(total_pixels) + pix] = last_tot;
             }
@@ -719,12 +783,20 @@ bool extract_root_in_process(const std::string& root_path, const std::string& ou
     }
     ofs.close();
 
-    std::remove(out_path.c_str());
+#ifdef _WIN32
+    if (MoveFileExA(tmp_path.c_str(), out_path.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
+        std::remove(tmp_path.c_str());
+        err_msg = "Failed to finalize cache file rename: " + out_path;
+        return false;
+    }
+#else
     if (std::rename(tmp_path.c_str(), out_path.c_str()) != 0) {
         std::remove(tmp_path.c_str());
         err_msg = "Failed to finalize cache file rename: " + out_path;
         return false;
     }
+#endif
     return true;
 }
 #endif
@@ -782,7 +854,10 @@ void compute_slice_stats(
 
     int active_count = 0;
     int zero_count = 0;
+    int negative_count = 0;
     int missing_count = 0;
+    int hist_underflow = 0;
+    int hist_overflow = 0;
     size_t valid_count = 0;
     double shift_ref = 0.0;
     double s1 = 0.0;
@@ -808,8 +883,10 @@ void compute_slice_stats(
             const bool is_pos = (v > 0.0f);
             if (is_pos) {
                 ++active_count;
-            } else {
+            } else if (v == 0.0f) {
                 ++zero_count;
+            } else {
+                ++negative_count;
             }
 
             if ((include_zero && v >= 0.0f) || is_pos) {
@@ -833,7 +910,11 @@ void compute_slice_stats(
                     row_sum_ptr[ri] += dv;
                     ++row_cnt_ptr[ri];
 
-                    if (dv >= HIST_MIN && dv <= HIST_MAX) {
+                    if (dv < HIST_MIN) {
+                        ++hist_underflow;
+                    } else if (dv > HIST_MAX) {
+                        ++hist_overflow;
+                    } else {
                         int b = static_cast<int>(dv * 10.0);
                         if (b < 0) b = 0;
                         if (b >= HIST_BINS) b = HIST_BINS - 1;
@@ -852,18 +933,26 @@ void compute_slice_stats(
         }
     }
 
+    out_summary.valid_count = static_cast<int>(valid_count);
     out_summary.active_count = active_count;
     out_summary.zero_count = zero_count;
+    out_summary.negative_count = negative_count;
     out_summary.missing_count = missing_count;
     out_summary.hit_eff_pct = (n_pixels > 0)
         ? (100.0 * static_cast<double>(active_count) / static_cast<double>(n_pixels))
+        : 0.0;
+    const int present_count = active_count + zero_count + negative_count;
+    out_summary.present_active_pct = (present_count > 0)
+        ? (100.0 * static_cast<double>(active_count) / static_cast<double>(present_count))
         : 0.0;
 
     if (valid_count > 0u) {
         const double dn = static_cast<double>(valid_count);
         const double mean_offset = s1 / dn;
         const double mean = shift_ref + mean_offset;
-        const double var = (std::max)(0.0, (s2 - s1 * mean_offset) / dn);
+        const double var = (valid_count > 1u)
+            ? (std::max)(0.0, (s2 - s1 * mean_offset) / static_cast<double>(valid_count - 1u))
+            : 0.0;
         out_summary.has_value = true;
         out_summary.mean = mean;
         out_summary.std_dev = std::sqrt(var);
@@ -888,6 +977,9 @@ void compute_slice_stats(
 
     if (out_detailed) {
         out_detailed->summary = out_summary;
+        out_detailed->hist_underflow = hist_underflow;
+        out_detailed->hist_overflow = hist_overflow;
+        out_detailed->hist_in_range = hist_total;
         for (int ri = 0; ri < n_r; ++ri) {
             const size_t idx = static_cast<size_t>(ri);
             out_detailed->row_means[idx] =
@@ -1257,8 +1349,16 @@ bool ITKDataset::build_cache_for_root(const std::string& root_path, const std::s
         }
     }
 
-    failures << "To extract an uncached .root file, compile with -DUSE_CERN_ROOT=ON, "
-                "install CERN ROOT (`root` in PATH), or open a pre-built .itkbin cache.";
+    const bool has_ext_tools =
+        file_exists(path_join(path_join(app_dir, "engine"),
+                              "extract_root_to_cache.C"));
+    if (has_ext_tools) {
+        failures << "To extract an uncached .root file, compile with -DUSE_CERN_ROOT=ON, "
+                    "install CERN ROOT (`root` in PATH), or open a pre-built .itkbin cache.";
+    } else {
+        failures << "The built-in reader supports ZLIB and uncompressed ROOT files; "
+                    "for LZ4/ZSTD/LZMA ROOT files, recompile with -DUSE_CERN_ROOT=ON or open a pre-built .itkbin cache.";
+    }
     err_msg = "Failed to build .itkbin cache for ROOT file '" + root_path + "'. " + failures.str();
     return false;
 }
@@ -1309,14 +1409,16 @@ bool ITKDataset::load(const std::string& path, bool force_rebuild, std::string& 
     }
 
     const std::string app_dir = detect_app_dir();
-    const std::string cache_dir = path_join(app_dir, ".itk_cache");
-    if (!ensure_directory(cache_dir)) {
-        err_msg = "Failed to create cache directory: " + cache_dir;
+    const std::string cache_dir = resolve_writable_cache_dir(app_dir);
+    if (cache_dir.empty()) {
+        err_msg = "Failed to find a writable cache directory (tried app directory, LOCALAPPDATA, and TEMP).";
         return false;
     }
 
+    char hash_hex[16];
+    std::snprintf(hash_hex, sizeof(hash_hex), "%08x", fnv1a_path_hash32(canon_path));
     std::ostringstream cache_name;
-    cache_name << path_stem(canon_path) << "_" << fsize << "_" << mtime_sec << ".itkbin";
+    cache_name << path_stem(canon_path) << "_" << hash_hex << "_" << fsize << "_" << mtime_sec << ".itkbin";
     const std::string cache_path = path_join(cache_dir, cache_name.str());
 
     bool cache_hit = false;
@@ -1606,6 +1708,16 @@ RegionCompareBundle ITKDataset::compare_regions(
                         pd.mean_a = sa.mean;
                         pd.mean_b = sb.mean;
                         pd.delta = sb.mean - sa.mean;
+                        if (sa.valid_count > 0 && sb.valid_count > 0) {
+                            const double va = (sa.valid_count > 1)
+                                ? (sa.std_dev * sa.std_dev / static_cast<double>(sa.valid_count))
+                                : 0.0;
+                            const double vb = (sb.valid_count > 1)
+                                ? (sb.std_dev * sb.std_dev / static_cast<double>(sb.valid_count))
+                                : 0.0;
+                            pd.delta_se = std::sqrt(va + vb);
+                            pd.delta_se_valid = (sa.valid_count > 1 || sb.valid_count > 1);
+                        }
                         if (std::fabs(sa.mean) > 1e-12) {
                             pd.ratio_valid = true;
                             pd.ratio = sb.mean / sa.mean;
@@ -1871,7 +1983,7 @@ std::string ITKDataset::generate_csv(
     }
 
     oss << "\n[PAIRWISE_DIFFERENCES]\n";
-    oss << "charge_idx,charge_e,region_a,region_b,mean_a,mean_b,delta_b_minus_a,ratio_b_over_a,pct_offset\n";
+    oss << "charge_idx,charge_e,region_a,region_b,mean_a,mean_b,delta_b_minus_a,delta_se,ratio_b_over_a,pct_offset\n";
     for (size_t i = 0; i < reg_bundle.pairwise.size(); ++i) {
         const PairwiseDiff& pd = reg_bundle.pairwise[i];
         oss << pd.charge_idx << ","
@@ -1881,6 +1993,7 @@ std::string ITKDataset::generate_csv(
             << fmt_opt_double(pd.valid, pd.mean_a, 6) << ","
             << fmt_opt_double(pd.valid, pd.mean_b, 6) << ","
             << fmt_opt_double(pd.valid, pd.delta, 6) << ","
+            << fmt_opt_double(pd.valid && pd.delta_se_valid, pd.delta_se, 6) << ","
             << fmt_opt_double(pd.ratio_valid, pd.ratio, 6) << ","
             << fmt_opt_double(pd.ratio_valid, pd.pct_offset, 4) << "\n";
     }
@@ -1929,7 +2042,7 @@ std::string ITKDataset::generate_root_macro(
 
     oss << "// Auto-generated ATLAS ITkPixV2 (RD53C) Empirical Analysis Macro\n";
     oss << "// Strictly empirical histograms, maps, and curves (zero parametric models).\n";
-    oss << "// Run with: root -l -b -q 'itk_analysis.C'\n\n";
+    oss << "// Run with: root -l -b -q 'analyze_itk_empirical.C'\n\n";
     oss << "#include <TCanvas.h>\n";
     oss << "#include <TFile.h>\n";
     oss << "#include <TGraph.h>\n";
@@ -1937,6 +2050,7 @@ std::string ITKDataset::generate_root_macro(
     oss << "#include <TH1F.h>\n";
     oss << "#include <TH2F.h>\n";
     oss << "#include <TLegend.h>\n";
+    oss << "#include <TMultiGraph.h>\n";
     oss << "#include <TStyle.h>\n";
     oss << "#include <TTree.h>\n";
     oss << "#include <TTreeReader.h>\n";
@@ -1954,7 +2068,7 @@ std::string ITKDataset::generate_root_macro(
     oss << "    int c0, c1, r0, r1;\n";
     oss << "};\n\n";
 
-    oss << "void itk_analysis(const char* rootPath = \"" << escaped_file << "\") {\n";
+    oss << "void analyze_itk_empirical(const char* rootPath = \"" << escaped_file << "\") {\n";
     oss << "    gStyle->SetOptStat(0);\n";
     oss << "    gStyle->SetPalette(kViridis);\n\n";
     oss << "    const int N_COLS = " << info_.n_cols << ";\n";
@@ -2015,13 +2129,17 @@ std::string ITKDataset::generate_root_macro(
     oss << "            uCharges.push_back(kv.second);\n";
     oss << "    }\n";
     oss << "    const int nQ = (int)uCharges.size();\n";
+    oss << "    if (nQ <= 0) {\n";
+    oss << "        std::cerr << \"No finite charge steps found in CalibrationTree.\" << std::endl;\n";
+    oss << "        return;\n";
+    oss << "    }\n";
     oss << "    std::vector<int> validSelQ;\n";
     oss << "    for (int qi : selChargeIdx) {\n";
     oss << "        if (qi >= 0 && qi < nQ) validSelQ.push_back(qi);\n";
     oss << "    }\n";
-    oss << "    if (validSelQ.empty() && nQ > 0) validSelQ.push_back(nQ / 4);\n\n";
+    oss << "    if (validSelQ.empty()) validSelQ.push_back(nQ / 4);\n\n";
 
-    oss << "    // Prepare 2D chip maps, 1D region histograms, and empirical accumulators\n";
+    oss << "    // Prepare 2D chip maps, 1D region histograms, and Welford empirical accumulators\n";
     oss << "    std::vector<TH2F*> chipMaps;\n";
     oss << "    for (int qi : validSelQ) {\n";
     oss << "        TString hname = Form(\"h2_chip_q%d\", qi);\n";
@@ -2030,8 +2148,8 @@ std::string ITKDataset::generate_root_macro(
     oss << "    }\n\n";
 
     oss << "    const size_t nReg = regions.size();\n";
-    oss << "    std::vector<std::vector<double>> regSum(nReg, std::vector<double>(nQ, 0.0));\n";
-    oss << "    std::vector<std::vector<double>> regSum2(nReg, std::vector<double>(nQ, 0.0));\n";
+    oss << "    std::vector<std::vector<double>> regMean(nReg, std::vector<double>(nQ, 0.0));\n";
+    oss << "    std::vector<std::vector<double>> regM2(nReg, std::vector<double>(nQ, 0.0));\n";
     oss << "    std::vector<std::vector<int>> regCnt(nReg, std::vector<int>(nQ, 0));\n";
     oss << "    std::vector<std::vector<TH1F*>> regHists(nReg);\n";
     oss << "    for (size_t ri = 0; ri < nReg; ++ri) {\n";
@@ -2040,7 +2158,8 @@ std::string ITKDataset::generate_root_macro(
     oss << "            TString ht = Form(\"%s ToT @ %.0f e-;ToT;Pixels\", regions[ri].name.c_str(), uCharges[qi]);\n";
     oss << "            regHists[ri].push_back(new TH1F(hn, ht, 160, 0.0, 16.0));\n";
     oss << "        }\n";
-    oss << "    }\n\n";
+    oss << "    }\n";
+    oss << "    std::vector<std::vector<double>> pinCurves(pinnedPixels.size(), std::vector<double>(nQ, std::nan(\"\")));\n\n";
 
     oss << "    // Pass 2: stream CalibrationTree and fill empirical maps/histograms/curves\n";
     oss << "    const bool hasPixID = (tree->GetBranch(\"pixID\") != nullptr);\n";
@@ -2068,18 +2187,20 @@ std::string ITKDataset::generate_root_macro(
     oss << "        const auto& tv = *tots;\n";
     oss << "        size_t len = std::min(cv.size(), tv.size());\n";
     oss << "        std::fill(pixCurve.begin(), pixCurve.end(), std::nan(\"\"));\n";
-    oss << "        bool hasPos = false;\n";
     oss << "        for (size_t i = 0; i < len; ++i) {\n";
     oss << "            int qk = findQIdx(cv[i]);\n";
-    oss << "            if (qk >= 0) {\n";
+    oss << "            if (qk >= 0 && std::isfinite(tv[i])) {\n";
     oss << "                pixCurve[qk] = tv[i];\n";
-    oss << "                if (tv[i] > 0.0) hasPos = true;\n";
     oss << "            }\n";
+    oss << "        }\n";
+    oss << "        bool hasPos = false;\n";
+    oss << "        for (int k = 0; k < nQ; ++k) {\n";
+    oss << "            if (std::isfinite(pixCurve[k]) && pixCurve[k] > 0.0) { hasPos = true; break; }\n";
     oss << "        }\n";
     oss << "        if (USE_ZOH) {\n";
     oss << "            double last = 0.0;\n";
     oss << "            for (int k = 0; k < nQ; ++k) {\n";
-    oss << "                if (std::isfinite(pixCurve[k])) last = pixCurve[k];\n";
+    oss << "                if (std::isfinite(pixCurve[k]) && pixCurve[k] >= 0.0) last = pixCurve[k];\n";
     oss << "                pixCurve[k] = hasPos ? last : 0.0;\n";
     oss << "            }\n";
     oss << "        }\n\n";
@@ -2088,15 +2209,21 @@ std::string ITKDataset::generate_root_macro(
     oss << "            int qi = validSelQ[si];\n";
     oss << "            if (std::isfinite(pixCurve[qi])) chipMaps[si]->SetBinContent(col + 1, row + 1, pixCurve[qi]);\n";
     oss << "        }\n";
+    oss << "        for (size_t pi = 0; pi < pinnedPixels.size(); ++pi) {\n";
+    oss << "            if (pinnedPixels[pi].first == col && pinnedPixels[pi].second == row) {\n";
+    oss << "                pinCurves[pi] = pixCurve;\n";
+    oss << "            }\n";
+    oss << "        }\n";
     oss << "        for (size_t ri = 0; ri < nReg; ++ri) {\n";
     oss << "            const auto& reg = regions[ri];\n";
     oss << "            if (col < reg.c0 || col > reg.c1 || row < reg.r0 || row > reg.r1) continue;\n";
     oss << "            for (int k = 0; k < nQ; ++k) {\n";
     oss << "                double v = pixCurve[k];\n";
     oss << "                if (std::isfinite(v) && ((INCLUDE_ZERO && v >= 0.0) || v > 0.0)) {\n";
-    oss << "                    regSum[ri][k] += v;\n";
-    oss << "                    regSum2[ri][k] += v * v;\n";
     oss << "                    regCnt[ri][k] += 1;\n";
+    oss << "                    double delta = v - regMean[ri][k];\n";
+    oss << "                    regMean[ri][k] += delta / regCnt[ri][k];\n";
+    oss << "                    regM2[ri][k] += delta * (v - regMean[ri][k]);\n";
     oss << "                }\n";
     oss << "            }\n";
     oss << "            for (size_t si = 0; si < regHists[ri].size(); ++si) {\n";
@@ -2107,39 +2234,76 @@ std::string ITKDataset::generate_root_macro(
     oss << "        }\n";
     oss << "    }\n\n";
 
-    oss << "    // Build empirical TGraphErrors for region Mean ToT vs Charge\n";
-    oss << "    TCanvas* cCurves = new TCanvas(\"c_curves\", \"Empirical Mean ToT vs Charge\", 1100, 700);\n";
-    oss << "    TLegend* leg = new TLegend(0.15, 0.70, 0.45, 0.88);\n";
+    oss << "    // Build empirical TGraphErrors for region Mean ToT vs Charge via TMultiGraph\n";
     oss << "    const int colors[6] = {kAzure+1, kOrange+7, kGreen+2, kMagenta+1, kRed+1, kCyan+2};\n";
-    oss << "    bool firstDraw = true;\n";
-    oss << "    for (size_t ri = 0; ri < nReg; ++ri) {\n";
-    oss << "        auto* g = new TGraphErrors();\n";
-    oss << "        g->SetTitle(\"Empirical Mean ToT vs Charge;Charge [e-];Mean ToT\");\n";
-    oss << "        g->SetLineColor(colors[ri % 6]);\n";
-    oss << "        g->SetMarkerColor(colors[ri % 6]);\n";
-    oss << "        g->SetMarkerStyle(20);\n";
-    oss << "        g->SetLineWidth(2);\n";
-    oss << "        int pt = 0;\n";
-    oss << "        for (int k = 0; k < nQ; ++k) {\n";
-    oss << "            if (regCnt[ri][k] > 0) {\n";
-    oss << "                double mean = regSum[ri][k] / regCnt[ri][k];\n";
-    oss << "                double var = std::max(0.0, regSum2[ri][k] / regCnt[ri][k] - mean * mean);\n";
-    oss << "                g->SetPoint(pt, uCharges[k], mean);\n";
-    oss << "                g->SetPointError(pt, 0.0, std::sqrt(var));\n";
-    oss << "                ++pt;\n";
+    oss << "    if (nReg > 0) {\n";
+    oss << "        TCanvas* cCurves = new TCanvas(\"c_curves\", \"Empirical Mean ToT vs Charge\", 1100, 700);\n";
+    oss << "        TMultiGraph* mg = new TMultiGraph();\n";
+    oss << "        mg->SetTitle(\"Empirical Mean ToT vs Charge;Charge [e-];Mean ToT [BC]\");\n";
+    oss << "        TLegend* leg = new TLegend(0.15, 0.70, 0.55, 0.88);\n";
+    oss << "        leg->SetBorderSize(0); leg->SetFillStyle(0);\n";
+    oss << "        for (size_t ri = 0; ri < nReg; ++ri) {\n";
+    oss << "            auto* g = new TGraphErrors();\n";
+    oss << "            g->SetLineColor(colors[ri % 6]);\n";
+    oss << "            g->SetMarkerColor(colors[ri % 6]);\n";
+    oss << "            g->SetMarkerStyle(20);\n";
+    oss << "            g->SetLineWidth(2);\n";
+    oss << "            int pt = 0;\n";
+    oss << "            for (int k = 0; k < nQ; ++k) {\n";
+    oss << "                if (regCnt[ri][k] > 0) {\n";
+    oss << "                    double sd = (regCnt[ri][k] > 1) ? std::sqrt(std::max(0.0, regM2[ri][k] / (regCnt[ri][k] - 1))) : 0.0;\n";
+    oss << "                    g->SetPoint(pt, uCharges[k], regMean[ri][k]);\n";
+    oss << "                    g->SetPointError(pt, 0.0, sd);\n";
+    oss << "                    ++pt;\n";
+    oss << "                }\n";
     oss << "            }\n";
+    oss << "            mg->Add(g, \"PL\");\n";
+    oss << "            leg->AddEntry(g, Form(\"%s (mean +/- 1 sigma RMS)\", regions[ri].name.c_str()), \"lp\");\n";
     oss << "        }\n";
-    oss << "        g->Draw(firstDraw ? \"APL\" : \"PL SAME\");\n";
-    oss << "        firstDraw = false;\n";
-    oss << "        leg->AddEntry(g, regions[ri].name.c_str(), \"lp\");\n";
-    oss << "    }\n";
-    oss << "    leg->Draw();\n";
-    oss << "    cCurves->SaveAs(\"itk_empirical_curves.png\");\n\n";
+    oss << "        mg->Draw(\"A\");\n";
+    oss << "        leg->Draw();\n";
+    oss << "        cCurves->SaveAs(\"itk_empirical_curves.png\");\n";
+    oss << "    }\n\n";
 
-    oss << "    if (!chipMaps.empty()) {\n";
-    oss << "        TCanvas* cMap = new TCanvas(\"c_map\", \"Chip ToT Map\", 1000, 900);\n";
-    oss << "        chipMaps[0]->Draw(\"COLZ\");\n";
-    oss << "        cMap->SaveAs(\"itk_chip_map.png\");\n";
+    oss << "    if (nReg > 0 && !validSelQ.empty()) {\n";
+    oss << "        TCanvas* cHists = new TCanvas(\"c_hists\", \"Region ToT Distributions\", 1100, 700);\n";
+    oss << "        TLegend* hleg = new TLegend(0.60, 0.70, 0.89, 0.88);\n";
+    oss << "        hleg->SetBorderSize(0); hleg->SetFillStyle(0);\n";
+    oss << "        double hmax = 0.0;\n";
+    oss << "        for (size_t ri = 0; ri < nReg; ++ri) hmax = std::max(hmax, regHists[ri][0]->GetMaximum());\n";
+    oss << "        for (size_t ri = 0; ri < nReg; ++ri) {\n";
+    oss << "            if (ri == 0 && hmax > 0.0) regHists[ri][0]->SetMaximum(hmax * 1.2);\n";
+    oss << "            regHists[ri][0]->SetLineColor(colors[ri % 6]); regHists[ri][0]->SetLineWidth(2);\n";
+    oss << "            regHists[ri][0]->Draw(ri == 0 ? \"HIST\" : \"HIST SAME\");\n";
+    oss << "            hleg->AddEntry(regHists[ri][0], regions[ri].name.c_str(), \"l\");\n";
+    oss << "        }\n";
+    oss << "        hleg->Draw();\n";
+    oss << "        cHists->SaveAs(\"itk_region_hists.png\");\n";
+    oss << "    }\n\n";
+
+    oss << "    if (!pinnedPixels.empty()) {\n";
+    oss << "        TCanvas* cPix = new TCanvas(\"c_pixels\", \"Pinned Pixel Traces\", 1100, 700);\n";
+    oss << "        TMultiGraph* pmg = new TMultiGraph();\n";
+    oss << "        pmg->SetTitle(\"Pinned Pixels ToT vs Charge;Charge [e-];ToT [BC]\");\n";
+    oss << "        TLegend* pleg = new TLegend(0.15, 0.70, 0.45, 0.88);\n";
+    oss << "        pleg->SetBorderSize(0); pleg->SetFillStyle(0);\n";
+    oss << "        for (size_t pi = 0; pi < pinnedPixels.size(); ++pi) {\n";
+    oss << "            auto* gp = new TGraph();\n";
+    oss << "            gp->SetLineColor(colors[pi % 6]); gp->SetMarkerColor(colors[pi % 6]);\n";
+    oss << "            gp->SetMarkerStyle(20); gp->SetLineWidth(2);\n";
+    oss << "            int pt = 0;\n";
+    oss << "            for (int k = 0; k < nQ; ++k) if (std::isfinite(pinCurves[pi][k])) gp->SetPoint(pt++, uCharges[k], pinCurves[pi][k]);\n";
+    oss << "            pmg->Add(gp, \"PL\");\n";
+    oss << "            pleg->AddEntry(gp, Form(\"Pixel (%d,%d)\", pinnedPixels[pi].first, pinnedPixels[pi].second), \"lp\");\n";
+    oss << "        }\n";
+    oss << "        pmg->Draw(\"A\"); pleg->Draw();\n";
+    oss << "        cPix->SaveAs(\"itk_pinned_pixels.png\");\n";
+    oss << "    }\n\n";
+
+    oss << "    for (size_t si = 0; si < chipMaps.size(); ++si) {\n";
+    oss << "        TCanvas* cMap = new TCanvas(Form(\"c_map_%zu\", si), \"Chip ToT Map\", 1000, 900);\n";
+    oss << "        chipMaps[si]->Draw(\"COLZ\");\n";
+    oss << "        cMap->SaveAs(chipMaps.size() == 1 ? \"itk_chip_map.png\" : Form(\"itk_chip_map_q%d.png\", validSelQ[si]));\n";
     oss << "    }\n";
     oss << "    std::cout << \"Empirical ATLAS ITkPixV2 analysis complete.\" << std::endl;\n";
     oss << "}\n";

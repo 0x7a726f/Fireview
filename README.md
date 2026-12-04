@@ -38,12 +38,12 @@ build\Fireview.exe
 ### Windows release package
 
 ```bat
-package_release.bat v1.4.2
+package_release.bat v1.4.3
 ```
 
-This creates `dist\Fireview_v1.4.2_win64.zip`.
+This creates `dist\Fireview_v1.4.3_win64.zip`.
 
-### CMake
+### CMake (Windows Win32 / DirectX 11)
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release

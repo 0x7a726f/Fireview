@@ -76,7 +76,8 @@ struct PubExportConfig {
     bool show_sigma_bars = true;                // Show +/-1 sigma error bars on Mean ToT vs Charge
     bool hist_as_density = true;                // Probability density vs raw counts on histograms
     bool multicharge_split_panels = true;       // Split Multi-Charge ToT into stacked mini-panels with identical X/Y axes
-    bool show_col250_guide = true;              // Dashed vertical reference line at Col 250 on column profile
+    bool show_col250_guide = false;             // Dashed vertical reference line on 1D Column Average profile (default OFF)
+    int  ref_col = 250;                         // Reference column index when show_col250_guide is enabled
 };
 
 struct PubExportContext {
@@ -85,7 +86,7 @@ struct PubExportContext {
     DataMode data_mode = DataMode::ZOH;
     bool include_zero = false;
     ColormapId colormap = ColormapId::Viridis;
-    bool swap_axes = false;         // false => X=Col[0..399], Y=Row[0..383]; true => X=Row[0..383], Y=Col[0..399]
+    bool axes_row_x = false;        // false => X=Col[0..399], Y=Row[0..383]; true => X=Row[0..383], Y=Col[0..399]
     bool fixed_scale = true;
     std::vector<RegionDef> visible_regions;
     std::vector<PixelPin> pinned_pixels;

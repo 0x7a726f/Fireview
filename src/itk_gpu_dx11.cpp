@@ -48,7 +48,7 @@ struct alignas(16) ColorizeCB {
 
     uint32_t bg_grid;
     uint32_t bg_ref;
-    uint32_t pad0;
+    uint32_t ref_col;
     uint32_t pad1;
 };
 
@@ -83,7 +83,7 @@ cbuffer ColorizeParams : register(b0) {
 
     uint bg_grid;
     uint bg_ref;
-    uint pad0;
+    uint ref_col;
     uint pad1;
 };
 
@@ -141,7 +141,7 @@ void main(uint3 dtid : SV_DispatchThreadID) {
         px = bg_base;
         if (is_dead != 0u) {
             px = col_dead;
-        } else if (col == 250u) {
+        } else if (ref_col != 0xFFFFFFFFu && col == ref_col) {
             px = bg_ref;
         } else if ((col % 50u) == 0u || (row % 48u) == 0u) {
             px = bg_grid;
@@ -699,6 +699,9 @@ GpuMapResult DX11GpuEngine::render_chip_map(const GpuMapParams& params) {
                                   : ColormapLUT::pack_rgba(220, 223, 228, 255);
     cb.bg_ref = params.dark_mode ? ColormapLUT::pack_rgba(58, 62, 70, 255)
                                  : ColormapLUT::pack_rgba(195, 200, 208, 255);
+    cb.ref_col = (params.ref_col >= 0 && params.ref_col < n_cols_)
+        ? static_cast<uint32_t>(params.ref_col)
+        : 0xFFFFFFFFu;
 
     {
         D3D11_MAPPED_SUBRESOURCE mapped = {};

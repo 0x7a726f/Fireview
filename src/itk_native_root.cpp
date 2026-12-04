@@ -105,7 +105,30 @@ struct BasketDesc {
     uint32_t objlen = 0;
     uint32_t nevbuf = 0;
     uint32_t last = 0;
+    int16_t cycle = 0;
+    uint8_t branch_kind = 0; // 0=charges, 1=tots, 2=pixID
+    std::string tree_name;
 };
+
+void dedup_and_sort_baskets(std::vector<BasketDesc>& vec) {
+    if (vec.size() <= 1u || vec.size() >= 32000u) return;
+    for (const auto& b : vec) {
+        if (b.cycle < 0) return;
+    }
+    // Deduplicate by fCycle keeping the latest file_offset (handles AutoSave stale baskets)
+    std::map<int16_t, BasketDesc> by_cycle;
+    for (const auto& b : vec) {
+        auto it = by_cycle.find(b.cycle);
+        if (it == by_cycle.end() || b.file_offset >= it->second.file_offset) {
+            by_cycle[b.cycle] = b;
+        }
+    }
+    vec.clear();
+    vec.reserve(by_cycle.size());
+    for (auto& kv : by_cycle) {
+        vec.push_back(std::move(kv.second));
+    }
+}
 
 constexpr size_t kMaxDecompressedBasketBytes = 256u * 1024u * 1024u;
 constexpr size_t kMaxTotalBranchEntries = 4000000u;
@@ -281,10 +304,18 @@ bool decode_vector_branch_baskets(const uint8_t* file_data,
             cur += 4;
 
             bool is_float32 = false;
-            if (has_bc && count > 0) {
-                if (payload_bytes == 6u + count * 4u) {
-                    is_float32 = true;
-                } else if (payload_bytes != 6u + count * 8u) {
+            if (count > 0) {
+                const uint64_t c64 = static_cast<uint64_t>(count);
+                if (has_bc) {
+                    if (static_cast<uint64_t>(payload_bytes) == 6ULL + c64 * 4ULL) {
+                        is_float32 = true;
+                    } else if (static_cast<uint64_t>(payload_bytes) != 6ULL + c64 * 8ULL) {
+                        if (cur + static_cast<size_t>(count) * 8 > data_end &&
+                            cur + static_cast<size_t>(count) * 4 <= data_end) {
+                            is_float32 = true;
+                        }
+                    }
+                } else {
                     if (cur + static_cast<size_t>(count) * 8 > data_end &&
                         cur + static_cast<size_t>(count) * 4 <= data_end) {
                         is_float32 = true;
@@ -480,16 +511,14 @@ bool extract_root_builtin(const std::string& root_path,
     }
     const size_t scan_end = static_cast<size_t>(f_end);
 
-    std::vector<BasketDesc> charges_baskets;
-    std::vector<BasketDesc> tots_baskets;
-    std::vector<BasketDesc> pixid_baskets;
+    std::vector<BasketDesc> all_baskets;
 
     size_t pos = static_cast<size_t>(f_begin);
     while (pos + 26 <= scan_end) {
         const int32_t nbytes_signed = read_be_i32(file_data.data() + pos);
         if (nbytes_signed < 0) {
             const size_t skip = static_cast<size_t>(-static_cast<int64_t>(nbytes_signed));
-            if (skip == 0 || pos + skip > scan_end) {
+            if (skip == 0 || skip > scan_end - pos) {
                 err_msg = "Truncated or corrupt ROOT file (free gap extends past fEND).";
                 return false;
             }
@@ -499,47 +528,93 @@ bool extract_root_builtin(const std::string& root_path,
         if (nbytes_signed == 0) break;
 
         const uint32_t nbytes = static_cast<uint32_t>(nbytes_signed);
-        if (nbytes < 26u || pos + nbytes > file_size) {
-            err_msg = "Truncated or corrupt ROOT file (record extends past EOF).";
+        if (nbytes < 26u || static_cast<size_t>(nbytes) > scan_end - pos) {
+            err_msg = "Truncated or corrupt ROOT file (record extends past fEND).";
             return false;
         }
 
         const int16_t kver = read_be_i16(file_data.data() + pos + 4);
         const uint32_t objlen = read_be32(file_data.data() + pos + 6);
         const uint16_t keylen = read_be16(file_data.data() + pos + 14);
+        const int16_t fcycle = read_be_i16(file_data.data() + pos + 16);
+        const uint32_t min_hdr = (kver > 1000) ? 34u : 26u;
 
-        size_t o = pos + (kver > 1000 ? 34u : 26u);
-        const size_t key_end = (std::min)(file_size, pos + static_cast<size_t>(keylen));
+        if (keylen >= min_hdr && keylen <= nbytes) {
+            size_t o = pos + min_hdr;
+            const size_t key_end = pos + static_cast<size_t>(keylen);
 
-        std::string cls_name, key_name, key_title;
-        if (read_root_tstring(file_data.data(), key_end, o, cls_name) &&
-            read_root_tstring(file_data.data(), key_end, o, key_name) &&
-            read_root_tstring(file_data.data(), key_end, o, key_title)) {
-            if (cls_name == "TBasket" && o + 18 <= key_end) {
-                const uint32_t b_nevbuf = read_be32(file_data.data() + o + 10);
-                const uint32_t b_last   = read_be32(file_data.data() + o + 14);
-                const std::string lname = to_lower_str(key_name);
+            std::string cls_name, key_name, key_title;
+            if (read_root_tstring(file_data.data(), key_end, o, cls_name) &&
+                read_root_tstring(file_data.data(), key_end, o, key_name) &&
+                read_root_tstring(file_data.data(), key_end, o, key_title)) {
+                if (cls_name == "TBasket" && o + 18 <= key_end) {
+                    const uint32_t b_nevbuf = read_be32(file_data.data() + o + 10);
+                    const uint32_t b_last   = read_be32(file_data.data() + o + 14);
+                    const std::string lname = to_lower_str(key_name);
 
-                BasketDesc bd{};
-                bd.file_offset = pos;
-                bd.nbytes = nbytes;
-                bd.keylen = keylen;
-                bd.objlen = objlen;
-                bd.nevbuf = b_nevbuf;
-                bd.last = b_last;
+                    int bkind = -1;
+                    if (lname == "charges" || lname == "charge") bkind = 0;
+                    else if (lname == "tots" || lname == "tot") bkind = 1;
+                    else if (lname == "pixid" || lname == "pixelid") bkind = 2;
 
-                if (lname == "charges" || lname == "charge") {
-                    charges_baskets.push_back(bd);
-                } else if (lname == "tots" || lname == "tot") {
-                    tots_baskets.push_back(bd);
-                } else if (lname == "pixid" || lname == "pixelid") {
-                    pixid_baskets.push_back(bd);
+                    if (bkind >= 0) {
+                        BasketDesc bd{};
+                        bd.file_offset = pos;
+                        bd.nbytes = nbytes;
+                        bd.keylen = keylen;
+                        bd.objlen = objlen;
+                        bd.nevbuf = b_nevbuf;
+                        bd.last = b_last;
+                        bd.cycle = fcycle;
+                        bd.branch_kind = static_cast<uint8_t>(bkind);
+                        bd.tree_name = key_title;
+                        all_baskets.push_back(std::move(bd));
+                    }
                 }
             }
         }
 
         pos += nbytes;
     }
+
+    // Isolate baskets belonging to a single parent TTree (preferring CalibrationTree)
+    std::string target_tree_lower;
+    bool has_calib_tree = false;
+    std::map<std::string, uint32_t> tree_branch_mask;
+    std::vector<std::string> tree_order;
+    for (const auto& b : all_baskets) {
+        const std::string lt = to_lower_str(b.tree_name);
+        if (lt == "calibrationtree") has_calib_tree = true;
+        if (tree_branch_mask.find(lt) == tree_branch_mask.end()) {
+            tree_order.push_back(lt);
+        }
+        tree_branch_mask[lt] |= (1u << b.branch_kind);
+    }
+    if (has_calib_tree) {
+        target_tree_lower = "calibrationtree";
+    } else {
+        for (const auto& lt : tree_order) {
+            if ((tree_branch_mask[lt] & 0x3u) == 0x3u) {
+                target_tree_lower = lt;
+                break;
+            }
+        }
+    }
+
+    std::vector<BasketDesc> charges_baskets;
+    std::vector<BasketDesc> tots_baskets;
+    std::vector<BasketDesc> pixid_baskets;
+    for (auto& b : all_baskets) {
+        if (!target_tree_lower.empty() && to_lower_str(b.tree_name) != target_tree_lower) {
+            continue;
+        }
+        if (b.branch_kind == 0u) charges_baskets.push_back(std::move(b));
+        else if (b.branch_kind == 1u) tots_baskets.push_back(std::move(b));
+        else pixid_baskets.push_back(std::move(b));
+    }
+    dedup_and_sort_baskets(charges_baskets);
+    dedup_and_sort_baskets(tots_baskets);
+    dedup_and_sort_baskets(pixid_baskets);
 
     if (charges_baskets.empty() || tots_baskets.empty()) {
         err_msg = "No 'charges' / 'tots' CalibrationTree TBaskets found in ROOT file.";
@@ -599,8 +674,10 @@ bool extract_root_builtin(const std::string& root_path,
             const uint32_t q0 = q_offs[e];
             const uint32_t q1 = q_offs[e + 1];
             const size_t len = static_cast<size_t>(q1 - q0);
-            if (len < lmin) lmin = len;
-            if (len > lmax) lmax = len;
+            if (len > 0) {
+                if (len < lmin) lmin = len;
+                if (len > lmax) lmax = len;
+            }
             for (uint32_t i = 0; i < static_cast<uint32_t>(len); ++i) {
                 const double q = q_vals[q0 + i];
                 if (!std::isfinite(q) || std::fabs(q) > 1.0e12) continue;
@@ -663,6 +740,9 @@ bool extract_root_builtin(const std::string& root_path,
     const uint32_t n_rows = ITK_DEFAULT_ROWS;
     const uint64_t total_pixels = itk_total_pixels(n_cols, n_rows);
     const uint32_t n_charges = static_cast<uint32_t>(unique_charges.size());
+    if (min_vec_len == (std::numeric_limits<size_t>::max)()) {
+        min_vec_len = n_charges;
+    }
     const uint32_t flags = (min_vec_len != n_charges || max_vec_len != n_charges)
         ? ITK_FLAG_PLATEAU_COMPRESSED : 0u;
 
@@ -719,7 +799,7 @@ bool extract_root_builtin(const std::string& root_path,
                 for (size_t i = 0; i < n_pts; ++i) {
                     const double q = q_vals[q0 + i];
                     const double t = t_vals[t0 + i];
-                    if (!std::isfinite(q) || std::fabs(q) > 1.0e12) continue;
+                    if (!std::isfinite(q) || std::fabs(q) > 1.0e12 || !std::isfinite(t)) continue;
                     // O(1) fast path when charge grid aligns directly with unique_charges[i]
                     int k = -1;
                     if (i < n_charges && std::fabs(unique_charges[i] - q) <= kChargeMergeTol) {
@@ -749,7 +829,7 @@ bool extract_root_builtin(const std::string& root_path,
                     float last_tot = 0.0f;
                     for (uint32_t k = 0; k < n_charges; ++k) {
                         const float rv = prow[k];
-                        if (std::isfinite(rv)) last_tot = rv;
+                        if (std::isfinite(rv) && rv >= 0.0f) last_tot = rv;
                         zrow[k] = last_tot;
                     }
                 } else {

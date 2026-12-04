@@ -1,3 +1,7 @@
+#ifndef _WIN32
+#error "Fireview's native GUI currently targets Windows (Win32 + DirectX 11)."
+#endif
+
 #define NOMINMAX
 #include <windows.h>
 #include <commdlg.h>
@@ -525,7 +529,7 @@ int main(int argc, char** argv) {
         };
         hooks.gpu_render_chip_map = [](int layer, int charge_idx, itk::DataMode mode,
                                        itk::ColormapId cmap, bool include_zero, bool swap_axes,
-                                       bool fixed_scale, bool dark_mode,
+                                       bool fixed_scale, bool dark_mode, int ref_col,
                                        ImTextureID& out_tex, int& out_w, int& out_h,
                                        float& out_vmin, float& out_vmax, double& out_ms) -> bool {
             itk::GpuMapParams p{};
@@ -537,6 +541,7 @@ int main(int argc, char** argv) {
             p.swap_axes = swap_axes;
             p.fixed_scale = fixed_scale;
             p.dark_mode = dark_mode;
+            p.ref_col = ref_col;
             auto r = g_gpuEngine.render_chip_map(p);
             if (!r.ok) return false;
             out_tex = r.tex_id;

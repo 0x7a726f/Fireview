@@ -21,6 +21,7 @@ struct GpuMapParams {
     bool swap_axes = false;
     bool fixed_scale = true;
     bool dark_mode = true;
+    int ref_col = -1;       // -1 = disabled; >= 0 highlights reference column on DeadPixels layer
 };
 
 struct GpuMapResult {

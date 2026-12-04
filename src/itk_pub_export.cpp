@@ -44,6 +44,7 @@ using std::max;
 #include <iomanip>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <string>
@@ -285,7 +286,7 @@ bool ensure_directory_recursive(const std::string& dir) {
 
 std::string fmt_int_commas(int64_t val) {
     const bool neg = val < 0;
-    uint64_t u = neg ? static_cast<uint64_t>(-val) : static_cast<uint64_t>(val);
+    uint64_t u = neg ? (static_cast<uint64_t>(-(val + 1)) + 1ULL) : static_cast<uint64_t>(val);
     std::string s = std::to_string(u);
     std::string out;
     int n = static_cast<int>(s.size());
@@ -446,22 +447,29 @@ std::string format_tick_label(double v, double step) {
 // ============================================================================
 
 #ifdef _WIN32
-struct GdiplusSession {
+struct GdiplusRuntime {
     ULONG_PTR token = 0;
     bool active = false;
 
-    GdiplusSession() {
+    GdiplusRuntime() {
         Gdiplus::GdiplusStartupInput input;
         if (Gdiplus::GdiplusStartup(&token, &input, nullptr) == Gdiplus::Ok) {
             active = true;
         }
     }
-    ~GdiplusSession() {
+    ~GdiplusRuntime() {
         if (active) {
             Gdiplus::GdiplusShutdown(token);
         }
     }
 };
+
+bool ensure_gdiplus_started() {
+    static std::mutex init_mtx;
+    std::lock_guard<std::mutex> lk(init_mtx);
+    static GdiplusRuntime runtime;
+    return runtime.active;
+}
 
 std::wstring utf8_to_wide(const std::string& s) {
     if (s.empty()) return std::wstring();
@@ -473,19 +481,32 @@ std::wstring utf8_to_wide(const std::string& s) {
 }
 
 bool get_png_encoder_clsid(CLSID& out_clsid) {
-    UINT num = 0;
-    UINT size = 0;
-    if (Gdiplus::GetImageEncodersSize(&num, &size) != Gdiplus::Ok || size == 0) return false;
-    std::vector<uint8_t> buf(size);
-    auto* encoders = reinterpret_cast<Gdiplus::ImageCodecInfo*>(buf.data());
-    if (Gdiplus::GetImageEncoders(num, size, encoders) != Gdiplus::Ok) return false;
-    for (UINT i = 0; i < num; ++i) {
-        if (encoders[i].MimeType && std::wcscmp(encoders[i].MimeType, L"image/png") == 0) {
-            out_clsid = encoders[i].Clsid;
-            return true;
+    static std::mutex clsid_mtx;
+    static bool initialized = false;
+    static bool cached_ok = false;
+    static CLSID cached_clsid{};
+
+    std::lock_guard<std::mutex> lk(clsid_mtx);
+    if (!initialized) {
+        initialized = true;
+        UINT num = 0;
+        UINT size = 0;
+        if (Gdiplus::GetImageEncodersSize(&num, &size) == Gdiplus::Ok && size > 0) {
+            std::vector<uint8_t> buf(size);
+            auto* encoders = reinterpret_cast<Gdiplus::ImageCodecInfo*>(buf.data());
+            if (Gdiplus::GetImageEncoders(num, size, encoders) == Gdiplus::Ok) {
+                for (UINT i = 0; i < num; ++i) {
+                    if (encoders[i].MimeType && std::wcscmp(encoders[i].MimeType, L"image/png") == 0) {
+                        cached_clsid = encoders[i].Clsid;
+                        cached_ok = true;
+                        break;
+                    }
+                }
+            }
         }
     }
-    return false;
+    out_clsid = cached_clsid;
+    return cached_ok;
 }
 #endif
 
@@ -506,6 +527,8 @@ public:
             gfx_->SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
             gfx_->SetCompositingQuality(Gdiplus::CompositingQualityHighQuality);
             gfx_->Clear(Gdiplus::Color(255, 255, 255, 255));
+            static std::mutex font_mtx;
+            std::lock_guard<std::mutex> lk(font_mtx);
             font_sans_ = std::make_unique<Gdiplus::FontFamily>(L"Arial");
             if (!font_sans_->IsAvailable()) {
                 font_sans_.reset(Gdiplus::FontFamily::GenericSansSerif()->Clone());
@@ -1496,8 +1519,8 @@ void draw_map_overlays(PubCanvas& cv, const PlotFrame& f, const ITKDataset& ds,
         const double mr = (dead.size() <= 80) ? (5.2 * s) : (dead.size() <= 400 ? (3.5 * s) : (2.2 * s));
         const double sw = (dead.size() <= 400) ? (1.2 * s) : 0.0;
         for (const auto& dp : dead) {
-            const double dx = ctx.swap_axes ? (dp.row + 0.5) : (dp.col + 0.5);
-            const double dy = ctx.swap_axes ? (dp.col + 0.5) : (dp.row + 0.5);
+            const double dx = ctx.axes_row_x ? (dp.row + 0.5) : (dp.col + 0.5);
+            const double dy = ctx.axes_row_x ? (dp.col + 0.5) : (dp.row + 0.5);
             cv.draw_marker(f.tx(dx), f.ty(dy), mr, MarkerShape::Square,
                            kColCrimson, kColCrimsonDk, sw, false);
         }
@@ -1512,10 +1535,10 @@ void draw_map_overlays(PubCanvas& cv, const PlotFrame& f, const ITKDataset& ds,
             const int r0 = std::clamp(std::min(r.row_min, r.row_max), 0, n_rows - 1);
             const int r1 = std::clamp(std::max(r.row_min, r.row_max), 0, n_rows - 1);
 
-            const double x0 = ctx.swap_axes ? f.tx(static_cast<double>(r0)) : f.tx(static_cast<double>(c0));
-            const double x1 = ctx.swap_axes ? f.tx(static_cast<double>(r1 + 1)) : f.tx(static_cast<double>(c1 + 1));
-            const double y_top = ctx.swap_axes ? f.ty(static_cast<double>(c1 + 1)) : f.ty(static_cast<double>(r1 + 1));
-            const double y_bot = ctx.swap_axes ? f.ty(static_cast<double>(c0)) : f.ty(static_cast<double>(r0));
+            const double x0 = ctx.axes_row_x ? f.tx(static_cast<double>(r0)) : f.tx(static_cast<double>(c0));
+            const double x1 = ctx.axes_row_x ? f.tx(static_cast<double>(r1 + 1)) : f.tx(static_cast<double>(c1 + 1));
+            const double y_top = ctx.axes_row_x ? f.ty(static_cast<double>(c1 + 1)) : f.ty(static_cast<double>(r1 + 1));
+            const double y_bot = ctx.axes_row_x ? f.ty(static_cast<double>(c0)) : f.ty(static_cast<double>(r0));
 
             const ColorRGBA col = pub_color_from_float4(r.color, ri);
             // White halo + crisp colored ROI outline
@@ -1539,8 +1562,8 @@ void draw_map_overlays(PubCanvas& cv, const PlotFrame& f, const ITKDataset& ds,
         for (size_t pi = 0; pi < ctx.pinned_pixels.size(); ++pi) {
             const auto& p = ctx.pinned_pixels[pi];
             if (p.col < 0 || p.col >= n_cols || p.row < 0 || p.row >= n_rows) continue;
-            const double px = f.tx(ctx.swap_axes ? (p.row + 0.5) : (p.col + 0.5));
-            const double py = f.ty(ctx.swap_axes ? (p.col + 0.5) : (p.row + 0.5));
+            const double px = f.tx(ctx.axes_row_x ? (p.row + 0.5) : (p.col + 0.5));
+            const double py = f.ty(ctx.axes_row_x ? (p.col + 0.5) : (p.row + 0.5));
             const ColorRGBA col = pub_color_from_float4(p.color, pi + 1);
             const double arm = 12.0 * s;
 
@@ -1577,8 +1600,8 @@ void render_chip_tot_map(PubCanvas& cv, const ITKDataset& ds,
     const auto& info = ds.info();
     const int qi = clamp_charge_idx(ds, ctx.charge_idx);
     const float* slice = ds.chip_map_ptr(qi, ctx.data_mode);
-    const int nx = ctx.swap_axes ? info.n_rows : info.n_cols;
-    const int ny = ctx.swap_axes ? info.n_cols : info.n_rows;
+    const int nx = ctx.axes_row_x ? info.n_rows : info.n_cols;
+    const int ny = ctx.axes_row_x ? info.n_cols : info.n_rows;
 
     double zmin = 0.0;
     double zmax = 15.0;
@@ -1592,7 +1615,7 @@ void render_chip_tot_map(PubCanvas& cv, const ITKDataset& ds,
                 if (v > fmax) fmax = v;
             }
         }
-        if (fmin < fmax) {
+        if (std::isfinite(fmin) && std::isfinite(fmax) && fmax > fmin + 1e-4) {
             zmin = fmin;
             zmax = fmax;
         }
@@ -1604,8 +1627,8 @@ void render_chip_tot_map(PubCanvas& cv, const ITKDataset& ds,
 
     for (int col = 0; col < info.n_cols; ++col) {
         for (int row = 0; row < info.n_rows; ++row) {
-            const int ix = ctx.swap_axes ? row : col;
-            const int iy = ctx.swap_axes ? (info.n_cols - 1 - col) : (info.n_rows - 1 - row);
+            const int ix = ctx.axes_row_x ? row : col;
+            const int iy = ctx.axes_row_x ? (info.n_cols - 1 - col) : (info.n_rows - 1 - row);
             const size_t dst = (static_cast<size_t>(iy) * static_cast<size_t>(nx) + static_cast<size_t>(ix)) * 4u;
             const float v = slice ? slice[static_cast<size_t>(col) * static_cast<size_t>(info.n_rows) + static_cast<size_t>(row)]
                                   : std::numeric_limits<float>::quiet_NaN();
@@ -1638,8 +1661,8 @@ void render_chip_tot_map(PubCanvas& cv, const ITKDataset& ds,
     const TickSpec xt = compute_nice_ticks(0.0, static_cast<double>(nx), 8, true);
     const TickSpec yt = compute_nice_ticks(0.0, static_cast<double>(ny), 8, true);
     draw_axis_frame(cv, lay.frame, xt, yt,
-                    ctx.swap_axes ? "Row Index" : "Column Index",
-                    ctx.swap_axes ? "Column Index" : "Row Index",
+                    ctx.axes_row_x ? "Row Index" : "Column Index",
+                    ctx.axes_row_x ? "Column Index" : "Row Index",
                     false);
     draw_colorbar(cv, lay.cb_x, lay.cb_y, lay.cb_w, lay.cb_h, lut, zmin, zmax, "ToT [25 ns BC]");
 
@@ -1655,12 +1678,18 @@ void render_chip_tot_map(PubCanvas& cv, const ITKDataset& ds,
             {"Active (ToT>0)", fmt_int_commas(sp.active_count)},
             {"Zero (ToT=0)", fmt_int_commas(sp.zero_count)},
             {"Missing (NaN)", fmt_int_commas(sp.missing_count)},
-            {"Hit Eff.", fmt_fixed(sp.hit_eff_pct, 2) + " %"},
-            {"Mean +/- sigma", sp.has_value ? (fmt_fixed(sp.mean, 3) + " +/- " + fmt_fixed(sp.std_dev, 3)) : "N/A"},
-            {"Median", sp.has_value ? (fmt_fixed(sp.median, 3) + " BC") : "N/A"},
-            {"Min / Max", sp.has_value ? (fmt_fixed(sp.min_val, 2) + " / " + fmt_fixed(sp.max_val, 2)) : "N/A"},
-            {"Always-Dead", fmt_int_commas(info.total_dead_pixels)}
+            {"Active Frac.", fmt_fixed(sp.hit_eff_pct, 2) + " %"}
         };
+        if (sp.missing_count > 0) {
+            s0.rows.push_back({"Active (present)", fmt_fixed(sp.present_active_pct, 2) + " %"});
+        }
+        s0.rows.push_back({"Mean +/- sigma", sp.has_value ? (fmt_fixed(sp.mean, 3) + " +/- " + fmt_fixed(sp.std_dev, 3)) : "N/A"});
+        s0.rows.push_back({"Median", sp.has_value ? (fmt_fixed(sp.median, 3) + " BC") : "N/A"});
+        s0.rows.push_back({"Min / Max", sp.has_value ? (fmt_fixed(sp.min_val, 2) + " / " + fmt_fixed(sp.max_val, 2)) : "N/A"});
+        if (st.hist_overflow > 0) {
+            s0.rows.push_back({"Overflow (>16 BC)", fmt_int_commas(st.hist_overflow)});
+        }
+        s0.rows.push_back({"Always-Dead", fmt_int_commas(info.total_dead_pixels)});
         secs.push_back(std::move(s0));
 
         if (!ctx.visible_regions.empty()) {
@@ -1677,7 +1706,7 @@ void render_chip_tot_map(PubCanvas& cv, const ITKDataset& ds,
                 sr.rows = {
                     {"N Pixels", fmt_int_commas(rr.n_pixels)},
                     {"Mean +/- sigma", rs.has_value ? (fmt_fixed(rs.mean, 3) + " +/- " + fmt_fixed(rs.std_dev, 3)) : "N/A"},
-                    {"Hit Eff. / Dead", fmt_fixed(rs.hit_eff_pct, 1) + "% / " + std::to_string(rr.n_dead_all_pulses)}
+                    {"Active% / Dead", fmt_fixed(rs.hit_eff_pct, 1) + "% / " + std::to_string(rr.n_dead_all_pulses)}
                 };
                 secs.push_back(std::move(sr));
             }
@@ -1695,8 +1724,8 @@ void render_least_charge_map(PubCanvas& cv, const ITKDataset& ds,
                              const PubExportConfig& cfg, const PubExportContext& ctx) {
     const auto& info = ds.info();
     const float* lc = ds.least_charge_ptr();
-    const int nx = ctx.swap_axes ? info.n_rows : info.n_cols;
-    const int ny = ctx.swap_axes ? info.n_cols : info.n_rows;
+    const int nx = ctx.axes_row_x ? info.n_rows : info.n_cols;
+    const int ny = ctx.axes_row_x ? info.n_cols : info.n_rows;
 
     std::vector<float> finite_vals;
     finite_vals.reserve(static_cast<size_t>(info.total_pixels));
@@ -1716,14 +1745,19 @@ void render_least_charge_map(PubCanvas& cv, const ITKDataset& ds,
     }
     const bool has_lc = !finite_vals.empty();
     double mean = 0.0, sd = 0.0, med = 0.0;
+    double true_min = 0.0, true_max = 0.0;
     if (has_lc) {
+        true_min = zmin;
+        true_max = zmax;
         mean = sum / static_cast<double>(finite_vals.size());
         double sq = 0.0;
         for (float v : finite_vals) {
             const double d = static_cast<double>(v) - mean;
             sq += d * d;
         }
-        sd = std::sqrt(sq / static_cast<double>(finite_vals.size()));
+        sd = (finite_vals.size() > 1)
+            ? std::sqrt(sq / static_cast<double>(finite_vals.size() - 1))
+            : 0.0;
         const size_t mid = finite_vals.size() / 2;
         std::nth_element(finite_vals.begin(), finite_vals.begin() + static_cast<ptrdiff_t>(mid), finite_vals.end());
         if (finite_vals.size() % 2 == 1) {
@@ -1742,7 +1776,6 @@ void render_least_charge_map(PubCanvas& cv, const ITKDataset& ds,
         zmax = (!info.charges.empty()) ? info.charges.back() : 10000.0;
     }
 
-    // Use Plasma if default Viridis or selected colormap
     const ColormapId cm = ctx.colormap;
     const ColormapLUT& lut = get_colormap_lut(cm);
     const bool paint_dead_in_raster = (ds.dead_pixels().size() > 200);
@@ -1751,8 +1784,8 @@ void render_least_charge_map(PubCanvas& cv, const ITKDataset& ds,
 
     for (int col = 0; col < info.n_cols; ++col) {
         for (int row = 0; row < info.n_rows; ++row) {
-            const int ix = ctx.swap_axes ? row : col;
-            const int iy = ctx.swap_axes ? (info.n_cols - 1 - col) : (info.n_rows - 1 - row);
+            const int ix = ctx.axes_row_x ? row : col;
+            const int iy = ctx.axes_row_x ? (info.n_cols - 1 - col) : (info.n_rows - 1 - row);
             const size_t dst = (static_cast<size_t>(iy) * static_cast<size_t>(nx) + static_cast<size_t>(ix)) * 4u;
             const float v = lc ? lc[static_cast<size_t>(col) * static_cast<size_t>(info.n_rows) + static_cast<size_t>(row)]
                                : std::numeric_limits<float>::quiet_NaN();
@@ -1786,8 +1819,8 @@ void render_least_charge_map(PubCanvas& cv, const ITKDataset& ds,
     const TickSpec xt = compute_nice_ticks(0.0, static_cast<double>(nx), 8, true);
     const TickSpec yt = compute_nice_ticks(0.0, static_cast<double>(ny), 8, true);
     draw_axis_frame(cv, lay.frame, xt, yt,
-                    ctx.swap_axes ? "Row Index" : "Column Index",
-                    ctx.swap_axes ? "Column Index" : "Row Index",
+                    ctx.axes_row_x ? "Row Index" : "Column Index",
+                    ctx.axes_row_x ? "Column Index" : "Row Index",
                     false);
     draw_colorbar(cv, lay.cb_x, lay.cb_y, lay.cb_w, lay.cb_h, lut, zmin, zmax, "Least Charge [e-]");
 
@@ -1802,8 +1835,8 @@ void render_least_charge_map(PubCanvas& cv, const ITKDataset& ds,
             {"Dead Frac.", fmt_fixed(100.0 * info.total_dead_pixels / std::max(1, info.total_pixels), 3) + " %"},
             {"Mean +/- sigma", has_lc ? (fmt_fixed(mean, 1) + " +/- " + fmt_fixed(sd, 1)) : "N/A"},
             {"Median", has_lc ? fmt_charge_e(med) : "N/A"},
-            {"Min Turn-On", has_lc ? fmt_charge_e(zmin) : "N/A"},
-            {"Max Turn-On", has_lc ? fmt_charge_e(zmax) : "N/A"}
+            {"Min Turn-On", has_lc ? fmt_charge_e(true_min) : "N/A"},
+            {"Max Turn-On", has_lc ? fmt_charge_e(true_max) : "N/A"}
         };
         secs.push_back(std::move(s0));
 
@@ -1830,8 +1863,8 @@ void render_always_dead_map(PubCanvas& cv, const ITKDataset& ds,
                             const PubExportConfig& cfg, const PubExportContext& ctx) {
     const auto& info = ds.info();
     const auto& dead = ds.dead_pixels();
-    const int nx = ctx.swap_axes ? info.n_rows : info.n_cols;
-    const int ny = ctx.swap_axes ? info.n_cols : info.n_rows;
+    const int nx = ctx.axes_row_x ? info.n_rows : info.n_cols;
+    const int ny = ctx.axes_row_x ? info.n_cols : info.n_rows;
 
     const Layout2D lay = make_2d_layout(cv, cfg, nx, ny, false);
     const std::string sub = build_auto_subtitle(ds, cfg, ctx, false);
@@ -1842,8 +1875,8 @@ void render_always_dead_map(PubCanvas& cv, const ITKDataset& ds,
     const TickSpec xt = compute_nice_ticks(0.0, static_cast<double>(nx), 8, true);
     const TickSpec yt = compute_nice_ticks(0.0, static_cast<double>(ny), 8, true);
     draw_axis_frame(cv, lay.frame, xt, yt,
-                    ctx.swap_axes ? "Row Index" : "Column Index",
-                    ctx.swap_axes ? "Column Index" : "Row Index",
+                    ctx.axes_row_x ? "Row Index" : "Column Index",
+                    ctx.axes_row_x ? "Column Index" : "Row Index",
                     true, true);
 
     const double s = cv.scale();
@@ -1858,10 +1891,10 @@ void render_always_dead_map(PubCanvas& cv, const ITKDataset& ds,
             const int c1 = std::clamp(std::max(r.col_min, r.col_max), 0, info.n_cols - 1);
             const int r0 = std::clamp(std::min(r.row_min, r.row_max), 0, info.n_rows - 1);
             const int r1 = std::clamp(std::max(r.row_min, r.row_max), 0, info.n_rows - 1);
-            const double x0 = ctx.swap_axes ? lay.frame.tx(static_cast<double>(r0)) : lay.frame.tx(static_cast<double>(c0));
-            const double x1 = ctx.swap_axes ? lay.frame.tx(static_cast<double>(r1 + 1)) : lay.frame.tx(static_cast<double>(c1 + 1));
-            const double y_top = ctx.swap_axes ? lay.frame.ty(static_cast<double>(c1 + 1)) : lay.frame.ty(static_cast<double>(r1 + 1));
-            const double y_bot = ctx.swap_axes ? lay.frame.ty(static_cast<double>(c0)) : lay.frame.ty(static_cast<double>(r0));
+            const double x0 = ctx.axes_row_x ? lay.frame.tx(static_cast<double>(r0)) : lay.frame.tx(static_cast<double>(c0));
+            const double x1 = ctx.axes_row_x ? lay.frame.tx(static_cast<double>(r1 + 1)) : lay.frame.tx(static_cast<double>(c1 + 1));
+            const double y_top = ctx.axes_row_x ? lay.frame.ty(static_cast<double>(c1 + 1)) : lay.frame.ty(static_cast<double>(r1 + 1));
+            const double y_bot = ctx.axes_row_x ? lay.frame.ty(static_cast<double>(c0)) : lay.frame.ty(static_cast<double>(r0));
             const ColorRGBA col = pub_color_from_float4(r.color, ri);
             cv.stroke_rect(x0, y_top, x1 - x0, y_bot - y_top, col.with_alpha(180), 1.8 * s, DashStyle::Dashed);
         }
@@ -1871,8 +1904,8 @@ void render_always_dead_map(PubCanvas& cv, const ITKDataset& ds,
         // High-count raster layer so SVG stays compact & fast even for thousands of dead pixels
         std::vector<uint8_t> rgba(static_cast<size_t>(nx) * static_cast<size_t>(ny) * 4u, 0u);
         for (const auto& dp : dead) {
-            const int ix = ctx.swap_axes ? dp.row : dp.col;
-            const int iy = ctx.swap_axes ? (info.n_cols - 1 - dp.col) : (info.n_rows - 1 - dp.row);
+            const int ix = ctx.axes_row_x ? dp.row : dp.col;
+            const int iy = ctx.axes_row_x ? (info.n_cols - 1 - dp.col) : (info.n_rows - 1 - dp.row);
             if (ix < 0 || ix >= nx || iy < 0 || iy >= ny) continue;
             const size_t dst = (static_cast<size_t>(iy) * static_cast<size_t>(nx) + static_cast<size_t>(ix)) * 4u;
             rgba[dst + 0] = kColCrimson.r;
@@ -1885,8 +1918,8 @@ void render_always_dead_map(PubCanvas& cv, const ITKDataset& ds,
         const double mr = (dead.size() <= 60) ? (5.8 * s) : (dead.size() <= 400 ? (3.8 * s) : (2.5 * s));
         const double sw = (dead.size() <= 400) ? (1.4 * s) : 0.7 * s;
         for (const auto& dp : dead) {
-            const double px = lay.frame.tx(ctx.swap_axes ? (dp.row + 0.5) : (dp.col + 0.5));
-            const double py = lay.frame.ty(ctx.swap_axes ? (dp.col + 0.5) : (dp.row + 0.5));
+            const double px = lay.frame.tx(ctx.axes_row_x ? (dp.row + 0.5) : (dp.col + 0.5));
+            const double py = lay.frame.ty(ctx.axes_row_x ? (dp.col + 0.5) : (dp.row + 0.5));
             cv.draw_marker(px, py, mr, MarkerShape::Square, kColCrimson, kColCrimsonDk, sw, false);
         }
 
@@ -1898,8 +1931,8 @@ void render_always_dead_map(PubCanvas& cv, const ITKDataset& ds,
             const double lh = 17.5 * s;
 
             for (const auto& dp : dead) {
-                const double px = lay.frame.tx(ctx.swap_axes ? (dp.row + 0.5) : (dp.col + 0.5));
-                const double py = lay.frame.ty(ctx.swap_axes ? (dp.col + 0.5) : (dp.row + 0.5));
+                const double px = lay.frame.tx(ctx.axes_row_x ? (dp.row + 0.5) : (dp.col + 0.5));
+                const double py = lay.frame.ty(ctx.axes_row_x ? (dp.col + 0.5) : (dp.row + 0.5));
                 const std::string tag = "(" + std::to_string(dp.col) + "," + std::to_string(dp.row) + ")";
                 const double lw = estimate_text_width(tag, lfs, true) + 8.0 * s;
 
@@ -2074,13 +2107,19 @@ void render_mean_tot_vs_charge(PubCanvas& cv, const ITKDataset& ds,
         const auto& rr = bundle.regions[ri];
         const ColorRGBA col = pub_color_from_float4(rr.region.color, ri);
         const MarkerShape shp = kShapes[ri % 4];
-        std::vector<Pt2> poly;
+        std::vector<Pt2> seg;
+        std::vector<Pt2> all_pts;
 
         for (const auto& pt : rr.full_curve) {
-            if (!pt.has_value) continue;
+            if (!pt.has_value) {
+                if (seg.size() >= 2) cv.draw_polyline(seg, col, 2.3 * s);
+                seg.clear();
+                continue;
+            }
             const double px = lay.frame.tx(pt.charge);
             const double py = lay.frame.ty(pt.mean);
-            poly.push_back({px, py});
+            seg.push_back({px, py});
+            all_pts.push_back({px, py});
             if (cfg.show_sigma_bars && pt.std_dev > 0.0) {
                 // Official CERN ATLASStyle: EndErrorSize(0) clean vertical +/-1 sigma RMS spread bars
                 const double py_hi = lay.frame.ty(pt.mean + pt.std_dev);
@@ -2088,8 +2127,8 @@ void render_mean_tot_vs_charge(PubCanvas& cv, const ITKDataset& ds,
                 cv.draw_line(px, py_lo, px, py_hi, col.with_alpha(185), 1.6 * s);
             }
         }
-        cv.draw_polyline(poly, col, 2.3 * s);
-        for (const auto& p : poly) {
+        if (seg.size() >= 2) cv.draw_polyline(seg, col, 2.3 * s);
+        for (const auto& p : all_pts) {
             cv.draw_marker(p.x, p.y, 4.6 * s, shp, col, kColWhite, 1.0 * s, false);
         }
 
@@ -2118,9 +2157,12 @@ void render_mean_tot_vs_charge(PubCanvas& cv, const ITKDataset& ds,
                 {"N Pixels", fmt_int_commas(rr.n_pixels)},
                 {"Mean +/- sigma", sp.has_value ? (fmt_fixed(sp.mean, 3) + " +/- " + fmt_fixed(sp.std_dev, 3)) : "N/A"},
                 {"Median", sp.has_value ? (fmt_fixed(sp.median, 3) + " BC") : "N/A"},
-                {"Hit Eff.", fmt_fixed(sp.hit_eff_pct, 2) + " %"},
-                {"Always-Dead", fmt_int_commas(rr.n_dead_all_pulses)}
+                {"Active Frac.", fmt_fixed(sp.hit_eff_pct, 2) + " %"}
             };
+            if (sp.missing_count > 0) {
+                sec.rows.push_back({"Active (present)", fmt_fixed(sp.present_active_pct, 2) + " %"});
+            }
+            sec.rows.push_back({"Always-Dead", fmt_int_commas(rr.n_dead_all_pulses)});
             secs.push_back(std::move(sec));
         }
         draw_external_stats_panel(cv, lay.stats_x, lay.stats_y, lay.stats_w, lay.stats_h,
@@ -2143,27 +2185,44 @@ void render_delta_tot_vs_charge(PubCanvas& cv, const ITKDataset& ds,
     const auto& cA = bundle.regions[0].full_curve;
     const auto& cB = bundle.regions[1].full_curve;
 
-    std::vector<Pt2> data_pts;
+    struct DeltaPt {
+        double q = 0.0;
+        double d = 0.0;
+        double se = 0.0;
+        bool valid_gap = false; // starts a new segment if previous charge was missing
+    };
+    std::vector<DeltaPt> data_pts;
     double dmin = 0.0, dmax = 0.0;
     double max_abs_delta = -1.0, max_abs_val = 0.0, max_abs_q = 0.0;
-    double sum_delta = 0.0;
     bool has_sel = false;
     bool has_sel_ratio = false;
-    double sel_delta = 0.0, sel_ratio = 0.0;
+    double sel_delta = 0.0, sel_se = 0.0, sel_ratio = 0.0;
+    bool prev_missing = false;
 
     const size_t nq = std::min(cA.size(), cB.size());
     for (size_t k = 0; k < nq; ++k) {
-        if (!cA[k].has_value || !cB[k].has_value) continue;
-        const double d = cB[k].mean - cA[k].mean;
-        data_pts.push_back({cA[k].charge, d});
-        if (data_pts.size() == 1) {
-            dmin = std::min(0.0, d);
-            dmax = std::max(0.0, d);
-        } else {
-            dmin = std::min(dmin, d);
-            dmax = std::max(dmax, d);
+        if (!cA[k].has_value || !cB[k].has_value) {
+            if (!data_pts.empty()) prev_missing = true;
+            continue;
         }
-        sum_delta += d;
+        const double d = cB[k].mean - cA[k].mean;
+        const double va = (cA[k].valid_count > 1)
+            ? (cA[k].std_dev * cA[k].std_dev / static_cast<double>(cA[k].valid_count))
+            : 0.0;
+        const double vb = (cB[k].valid_count > 1)
+            ? (cB[k].std_dev * cB[k].std_dev / static_cast<double>(cB[k].valid_count))
+            : 0.0;
+        const double se = std::sqrt(va + vb);
+        data_pts.push_back({cA[k].charge, d, se, prev_missing});
+        prev_missing = false;
+
+        if (data_pts.size() == 1) {
+            dmin = std::min(0.0, d - se);
+            dmax = std::max(0.0, d + se);
+        } else {
+            dmin = std::min(dmin, d - se);
+            dmax = std::max(dmax, d + se);
+        }
         if (std::fabs(d) > max_abs_delta) {
             max_abs_delta = std::fabs(d);
             max_abs_val = d;
@@ -2172,11 +2231,24 @@ void render_delta_tot_vs_charge(PubCanvas& cv, const ITKDataset& ds,
         if (static_cast<int>(k) == qi) {
             has_sel = true;
             sel_delta = d;
+            sel_se = se;
             if (std::fabs(cA[k].mean) > 1e-12) {
                 has_sel_ratio = true;
                 sel_ratio = cB[k].mean / cA[k].mean;
             }
         }
+    }
+
+    // Charge-weighted trapezoidal mean over the measured charge interval
+    double q_weighted_mean = 0.0;
+    if (data_pts.size() >= 2 && data_pts.back().q > data_pts.front().q) {
+        double area = 0.0;
+        for (size_t i = 1; i < data_pts.size(); ++i) {
+            area += 0.5 * (data_pts[i - 1].d + data_pts[i].d) * (data_pts[i].q - data_pts[i - 1].q);
+        }
+        q_weighted_mean = area / (data_pts.back().q - data_pts.front().q);
+    } else if (!data_pts.empty()) {
+        q_weighted_mean = data_pts[0].d;
     }
 
     double xmin = (!info.charges.empty()) ? info.charges.front() : 0.0;
@@ -2223,13 +2295,25 @@ void render_delta_tot_vs_charge(PubCanvas& cv, const ITKDataset& ds,
                      kColZeroDash.with_alpha(110), 1.3 * s, DashStyle::Dashed);
     }
 
-    std::vector<Pt2> screen_pts;
-    screen_pts.reserve(data_pts.size());
+    std::vector<Pt2> seg;
+    std::vector<Pt2> all_sp;
+    all_sp.reserve(data_pts.size());
     for (const auto& dp : data_pts) {
-        screen_pts.push_back({lay.frame.tx(dp.x), lay.frame.ty(dp.y)});
+        const double px = lay.frame.tx(dp.q);
+        const double py = lay.frame.ty(dp.d);
+        if (dp.se > 0.0) {
+            cv.draw_line(px, lay.frame.ty(dp.d - dp.se), px, lay.frame.ty(dp.d + dp.se),
+                         kColCrimson.with_alpha(180), 1.6 * s);
+        }
+        if (dp.valid_gap && !seg.empty()) {
+            if (seg.size() >= 2) cv.draw_polyline(seg, kColCrimson, 2.5 * s);
+            seg.clear();
+        }
+        seg.push_back({px, py});
+        all_sp.push_back({px, py});
     }
-    cv.draw_polyline(screen_pts, kColCrimson, 2.5 * s);
-    for (const auto& sp : screen_pts) {
+    if (seg.size() >= 2) cv.draw_polyline(seg, kColCrimson, 2.5 * s);
+    for (const auto& sp : all_sp) {
         cv.draw_marker(sp.x, sp.y, 5.4 * s, MarkerShape::Circle, kColCrimson, kColWhite, 1.1 * s, false);
     }
 
@@ -2239,7 +2323,7 @@ void render_delta_tot_vs_charge(PubCanvas& cv, const ITKDataset& ds,
     std::vector<LegendItem> leg;
     {
         LegendItem li{};
-        li.label = "Mean(" + regB.name + ") - Mean(" + regA.name + ")";
+        li.label = "Mean(" + regB.name + ") - Mean(" + regA.name + ") (+/- 1 SE)";
         li.color = kColCrimson;
         li.marker = MarkerShape::Circle;
         li.draw_line = true;
@@ -2258,20 +2342,24 @@ void render_delta_tot_vs_charge(PubCanvas& cv, const ITKDataset& ds,
 
     if (cfg.stats_outside) {
         const double qsel = (!info.charges.empty()) ? info.charges[static_cast<size_t>(qi)] : 0.0;
-        const double mean_delta = data_pts.empty() ? 0.0 : (sum_delta / static_cast<double>(data_pts.size()));
         std::vector<StatsSection> secs;
 
         StatsSection s0{};
         s0.header = "Difference Summary";
         s0.has_accent = true;
         s0.accent = kColCrimson;
+        const std::string delta_q_str = has_sel
+            ? (sel_se > 0.0
+                   ? (fmt_fixed(sel_delta, 4) + " +/- " + fmt_fixed(sel_se, 4))
+                   : (fmt_fixed(sel_delta, 4) + " BC"))
+            : "N/A";
         s0.rows = {
             {"Selected Q", fmt_charge_e(qsel)},
-            {"Delta @ Q", has_sel ? (fmt_fixed(sel_delta, 4) + " BC") : "N/A"},
+            {"Delta @ Q", delta_q_str},
             {"Ratio B/A @ Q", (has_sel && has_sel_ratio) ? fmt_fixed(sel_ratio, 4) : "N/A"},
             {"Max |Delta|", (max_abs_delta >= 0.0) ? (fmt_fixed(max_abs_val, 4) + " BC") : "N/A"},
             {"Peak Charge", (max_abs_delta >= 0.0) ? fmt_charge_e(max_abs_q) : "N/A"},
-            {"Mean Delta", !data_pts.empty() ? (fmt_fixed(mean_delta, 4) + " BC") : "N/A"}
+            {"Q-Weighted Mean", !data_pts.empty() ? (fmt_fixed(q_weighted_mean, 4) + " BC") : "N/A"}
         };
         secs.push_back(std::move(s0));
 
@@ -2395,7 +2483,8 @@ void render_region_tot_dist(PubCanvas& cv, const ITKDataset& ds,
         std::vector<StatsSection> secs;
         for (size_t ri = 0; ri < bundle.regions.size(); ++ri) {
             const auto& rr = bundle.regions[ri];
-            const auto& sp = rr.at_charges[0].summary;
+            const auto& dc = rr.at_charges[0];
+            const auto& sp = dc.summary;
             StatsSection sec{};
             sec.header = rr.region.name;
             sec.has_accent = true;
@@ -2405,8 +2494,14 @@ void render_region_tot_dist(PubCanvas& cv, const ITKDataset& ds,
                 {"Active", fmt_int_commas(sp.active_count)},
                 {"Mean +/- sigma", sp.has_value ? (fmt_fixed(sp.mean, 3) + " +/- " + fmt_fixed(sp.std_dev, 3)) : "N/A"},
                 {"Median", sp.has_value ? (fmt_fixed(sp.median, 3) + " BC") : "N/A"},
-                {"Hit Eff.", fmt_fixed(sp.hit_eff_pct, 2) + " %"}
+                {"Active Frac.", fmt_fixed(sp.hit_eff_pct, 2) + " %"}
             };
+            if (sp.missing_count > 0) {
+                sec.rows.push_back({"Active (present)", fmt_fixed(sp.present_active_pct, 2) + " %"});
+            }
+            if (dc.hist_overflow > 0) {
+                sec.rows.push_back({"Overflow (>16 BC)", fmt_int_commas(dc.hist_overflow)});
+            }
             secs.push_back(std::move(sec));
         }
         draw_external_stats_panel(cv, lay.stats_x, lay.stats_y, lay.stats_w, lay.stats_h,
@@ -2610,8 +2705,14 @@ void render_multicharge_tot_dist(PubCanvas& cv, const ITKDataset& ds,
                 {"Active", fmt_int_commas(sp.active_count)},
                 {"Mean +/- sigma", sp.has_value ? (fmt_fixed(sp.mean, 3) + " +/- " + fmt_fixed(sp.std_dev, 3)) : "N/A"},
                 {"Median", sp.has_value ? (fmt_fixed(sp.median, 3) + " BC") : "N/A"},
-                {"Hit Eff.", fmt_fixed(sp.hit_eff_pct, 2) + " %"}
+                {"Active Frac.", fmt_fixed(sp.hit_eff_pct, 2) + " %"}
             };
+            if (sp.missing_count > 0) {
+                sec.rows.push_back({"Active (present)", fmt_fixed(sp.present_active_pct, 2) + " %"});
+            }
+            if (at_q[i].hist_overflow > 0) {
+                sec.rows.push_back({"Overflow (>16 BC)", fmt_int_commas(at_q[i].hist_overflow)});
+            }
             secs.push_back(std::move(sec));
         }
         draw_external_stats_panel(cv, lay.stats_x, lay.stats_y, lay.stats_w, lay.stats_h,
@@ -2684,26 +2785,32 @@ void render_pixel_vs_region_traces(PubCanvas& cv, const ITKDataset& ds,
 
     std::vector<LegendItem> leg;
 
-    // 1) Reference region & chip averages (dashed background curves)
+    // 1) Reference region & chip averages (dashed background curves, segmented across NaN gaps)
     for (size_t ri = 0; ri < ref_bundle.regions.size(); ++ri) {
         const auto& rr = ref_bundle.regions[ri];
         const ColorRGBA col = (ri == 0) ? kColCharcoal : pub_color_from_float4(rr.region.color, ri);
-        std::vector<Pt2> poly;
+        const double lw = (ri == 0 ? 2.2 : 1.9) * s;
+        const DashStyle ds_style = (ri == 0) ? DashStyle::Dashed : DashStyle::DashDot;
+        std::vector<Pt2> seg;
         for (const auto& pt : rr.full_curve) {
-            if (pt.has_value) poly.push_back({lay.frame.tx(pt.charge), lay.frame.ty(pt.mean)});
+            if (pt.has_value) {
+                seg.push_back({lay.frame.tx(pt.charge), lay.frame.ty(pt.mean)});
+            } else {
+                if (seg.size() >= 2) cv.draw_polyline(seg, col.with_alpha(200), lw, ds_style);
+                seg.clear();
+            }
         }
-        cv.draw_polyline(poly, col.with_alpha(200), (ri == 0 ? 2.2 : 1.9) * s,
-                         (ri == 0) ? DashStyle::Dashed : DashStyle::DashDot);
+        if (seg.size() >= 2) cv.draw_polyline(seg, col.with_alpha(200), lw, ds_style);
         LegendItem li{};
         li.label = (ri == 0) ? "Whole Chip Mean" : (rr.region.name + " Mean");
         li.color = col;
         li.marker = MarkerShape::None;
-        li.dash = (ri == 0) ? DashStyle::Dashed : DashStyle::DashDot;
+        li.dash = ds_style;
         li.draw_line = true;
         leg.push_back(std::move(li));
     }
 
-    // 2) Pinned pixel empirical traces respecting active DataMode (ZOH vs Raw)
+    // 2) Pinned pixel empirical traces respecting active DataMode (ZOH vs Raw, segmented across NaN gaps)
     const bool mode_is_raw = (ctx.data_mode == DataMode::Raw);
     bool any_raw_marker = false;
     for (size_t pi = 0; pi < pix_reports.size(); ++pi) {
@@ -2711,20 +2818,26 @@ void render_pixel_vs_region_traces(PubCanvas& cv, const ITKDataset& ds,
         const ColorRGBA col = pub_color_from_float4(ctx.pinned_pixels[pi].color, pi + 1);
         const auto& main_curve = mode_is_raw ? pr.curve_raw : pr.curve_zoh;
 
-        std::vector<Pt2> main_pts;
+        std::vector<Pt2> seg;
+        std::vector<Pt2> all_main_pts;
         std::vector<Pt2> raw_pts;
         const size_t nq = std::min(info.charges.size(), main_curve.size());
         for (size_t k = 0; k < nq; ++k) {
             const float vm = main_curve[k];
             if (std::isfinite(vm)) {
-                main_pts.push_back({lay.frame.tx(info.charges[k]), lay.frame.ty(static_cast<double>(vm))});
+                const Pt2 sp{lay.frame.tx(info.charges[k]), lay.frame.ty(static_cast<double>(vm))};
+                seg.push_back(sp);
+                all_main_pts.push_back(sp);
+            } else {
+                if (seg.size() >= 2) cv.draw_polyline(seg, col, 2.5 * s, DashStyle::Solid);
+                seg.clear();
             }
             if (!mode_is_raw && k < pr.curve_raw.size() && std::isfinite(pr.curve_raw[k])) {
                 raw_pts.push_back({lay.frame.tx(info.charges[k]), lay.frame.ty(static_cast<double>(pr.curve_raw[k]))});
             }
         }
-        cv.draw_polyline(main_pts, col, 2.5 * s, DashStyle::Solid);
-        for (const auto& p : main_pts) {
+        if (seg.size() >= 2) cv.draw_polyline(seg, col, 2.5 * s, DashStyle::Solid);
+        for (const auto& p : all_main_pts) {
             cv.draw_marker(p.x, p.y, 3.8 * s, MarkerShape::Circle, col, col, 0.8 * s, false);
         }
         for (const auto& p : raw_pts) {
@@ -2884,7 +2997,7 @@ void render_row_average_profile(PubCanvas& cv, const ITKDataset& ds,
                 if (!std::isfinite(v)) continue;
                 sq += (v - mean) * (v - mean);
             }
-            const double rstd = cnt > 0 ? std::sqrt(sq / cnt) : 0.0;
+            const double rstd = cnt > 1 ? std::sqrt(sq / static_cast<double>(cnt - 1)) : 0.0;
 
             StatsSection sec{};
             sec.header = rr.region.name;
@@ -2956,12 +3069,14 @@ void render_col_average_profile(PubCanvas& cv, const ITKDataset& ds,
     const double s = cv.scale();
     cv.push_clip(lay.frame.x, lay.frame.y, lay.frame.w, lay.frame.h);
 
-    if (cfg.show_col250_guide && info.n_cols > 250) {
-        const double gx = lay.frame.tx(250.0);
+    if (cfg.show_col250_guide && cfg.ref_col >= 0 && cfg.ref_col < info.n_cols) {
+        const double gx = lay.frame.tx(static_cast<double>(cfg.ref_col));
         cv.draw_line(gx, lay.frame.y, gx, lay.frame.y + lay.frame.h,
                      kColCrimson.with_alpha(185), 1.8 * s, DashStyle::Dashed);
-        cv.fill_rect(gx + 6.0 * s, lay.frame.y + 16.0 * s, 94.0 * s, 24.0 * s, kColWhite.with_alpha(230));
-        cv.draw_text(gx + 11.0 * s, lay.frame.y + 28.0 * s, "Col = 250", 16.5 * s,
+        const std::string ref_lbl = "Col = " + std::to_string(cfg.ref_col);
+        const double lbl_w = estimate_text_width(ref_lbl, 16.5 * s, true) + 14.0 * s;
+        cv.fill_rect(gx + 6.0 * s, lay.frame.y + 16.0 * s, lbl_w, 24.0 * s, kColWhite.with_alpha(230));
+        cv.draw_text(gx + 11.0 * s, lay.frame.y + 28.0 * s, ref_lbl, 16.5 * s,
                      kColCrimson, AlignH::Left, AlignV::Middle, true);
     }
 
@@ -3017,7 +3132,7 @@ void render_col_average_profile(PubCanvas& cv, const ITKDataset& ds,
                 if (!std::isfinite(v)) continue;
                 sq += (v - mean) * (v - mean);
             }
-            const double cstd = cnt > 0 ? std::sqrt(sq / cnt) : 0.0;
+            const double cstd = cnt > 1 ? std::sqrt(sq / static_cast<double>(cnt - 1)) : 0.0;
 
             StatsSection sec{};
             sec.header = rr.region.name;
@@ -3098,7 +3213,8 @@ void render_dead_spatial_profiles(PubCanvas& cv, const ITKDataset& ds,
     {
         const TickSpec xt = compute_nice_ticks(0.0, static_cast<double>(info.n_cols), 8, true);
         const TickSpec yt = compute_nice_ticks(0.0, top_f.ymax, 4, true);
-        draw_axis_frame(cv, top_f, xt, yt, "Column Index (0..399)", "Dead / Col", true, false, 0.92, true);
+        const std::string x_col_lbl = "Column Index (0.." + std::to_string(std::max(0, info.n_cols - 1)) + ")";
+        draw_axis_frame(cv, top_f, xt, yt, x_col_lbl, "Dead / Col", true, false, 0.92, true);
 
         cv.push_clip(top_f.x, top_f.y, top_f.w, top_f.h);
         const double bw = std::max(2.6 * s, top_f.w / std::max(1, info.n_cols));
@@ -3117,7 +3233,8 @@ void render_dead_spatial_profiles(PubCanvas& cv, const ITKDataset& ds,
     {
         const TickSpec xt = compute_nice_ticks(0.0, static_cast<double>(info.n_rows), 8, true);
         const TickSpec yt = compute_nice_ticks(0.0, bot_f.ymax, 4, true);
-        draw_axis_frame(cv, bot_f, xt, yt, "Row Index (0..383)", "Dead / Row", true, false, 0.92, true);
+        const std::string x_row_lbl = "Row Index (0.." + std::to_string(std::max(0, info.n_rows - 1)) + ")";
+        draw_axis_frame(cv, bot_f, xt, yt, x_row_lbl, "Dead / Row", true, false, 0.92, true);
 
         cv.push_clip(bot_f.x, bot_f.y, bot_f.w, bot_f.h);
         const double bw = std::max(2.6 * s, bot_f.w / std::max(1, info.n_rows));
@@ -3200,6 +3317,7 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
     oss << "// Strictly empirical histograms, maps, profiles, and graphs.\n";
     oss << "// Usage: root -l -b -q 'cern_publication_export.C'\n";
     oss << "// ============================================================================\n\n";
+    oss << "#include <TBox.h>\n";
     oss << "#include <TCanvas.h>\n";
     oss << "#include <TFile.h>\n";
     oss << "#include <TGraph.h>\n";
@@ -3209,6 +3327,7 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
     oss << "#include <TLatex.h>\n";
     oss << "#include <TLegend.h>\n";
     oss << "#include <TLine.h>\n";
+    oss << "#include <TMarker.h>\n";
     oss << "#include <TMultiGraph.h>\n";
     oss << "#include <TStyle.h>\n";
     oss << "#include <TTree.h>\n";
@@ -3260,7 +3379,15 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
     oss << "    gStyle->SetTitleSize(0.048, \"xyz\");\n";
     oss << "    gStyle->SetTitleOffset(1.30, \"x\");\n";
     oss << "    gStyle->SetTitleOffset(1.35, \"y\");\n";
-    oss << "    gStyle->SetPalette(kViridis);\n";
+    const char* root_palette = "kViridis";
+    switch (ctx.colormap) {
+        case ColormapId::Plasma:   root_palette = "kPlasma"; break;
+        case ColormapId::Inferno:  root_palette = "kInferno"; break;
+        case ColormapId::Turbo:    root_palette = "kRainBow"; break;
+        case ColormapId::CernBird: root_palette = "kBird"; break;
+        default:                   root_palette = "kViridis"; break;
+    }
+    oss << "    gStyle->SetPalette(" << root_palette << ");\n";
     oss << "}\n\n";
 
     oss << "static void DrawAtlasHeader(const char* subtitle) {\n";
@@ -3295,9 +3422,17 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
                                     ? ctx.visible_regions[static_cast<size_t>(ctx.multi_q_target_region)]
                                     : make_whole_chip_region(info);
 
+    const int active_ref_col = (cfg.show_col250_guide && cfg.ref_col >= 0 && cfg.ref_col < info.n_cols)
+        ? cfg.ref_col : -1;
+
     oss << "    const bool USE_ZOH = " << (ctx.data_mode == DataMode::ZOH ? "true" : "false") << ";\n";
     oss << "    const bool INCLUDE_ZERO = " << (ctx.include_zero ? "true" : "false") << ";\n";
-    oss << "    const bool SWAP_AXES = " << (ctx.swap_axes ? "true" : "false") << ";\n";
+    oss << "    const bool SWAP_AXES = " << (ctx.axes_row_x ? "true" : "false") << ";\n";
+    oss << "    const bool FIXED_SCALE = " << (ctx.fixed_scale ? "true" : "false") << ";\n";
+    oss << "    const bool OVERLAY_REGIONS = " << (cfg.overlay_regions_on_maps ? "true" : "false") << ";\n";
+    oss << "    const bool OVERLAY_PIXELS = " << (cfg.overlay_pixels_on_maps ? "true" : "false") << ";\n";
+    oss << "    const bool OVERLAY_DEAD_TOT = " << (cfg.overlay_dead_on_tot ? "true" : "false") << ";\n";
+    oss << "    const int REF_COL = " << active_ref_col << ";\n";
     oss << "    const int DIFF_A = " << diff_ia << ";\n";
     oss << "    const int DIFF_B = " << diff_ib << ";\n";
     oss << "    const int MQ_C0 = " << mq_target.col_min << ", MQ_C1 = " << mq_target.col_max
@@ -3348,9 +3483,10 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
     oss << "        if (uCharges.empty() || std::fabs(kv.second - uCharges.back()) > 1e-3) uCharges.push_back(kv.second);\n";
     oss << "    }\n";
     oss << "    const int nQ = (int)uCharges.size();\n";
+    oss << "    if (nQ <= 0) { std::cerr << \"No finite charge steps found in CalibrationTree.\" << std::endl; return; }\n";
     oss << "    const int qIdx = std::max(0, std::min(SEL_Q_IDX, nQ - 1));\n\n";
 
-    oss << "    // Allocate selected empirical accumulators\n";
+    oss << "    // Allocate selected empirical accumulators (Welford online mean & M2)\n";
     oss << "    const int NX = SWAP_AXES ? N_ROWS : N_COLS;\n";
     oss << "    const int NY = SWAP_AXES ? N_COLS : N_ROWS;\n";
     oss << "    const char* X_LBL = SWAP_AXES ? \"Row Index\" : \"Column Index\";\n";
@@ -3363,19 +3499,26 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
     oss << "    const size_t nReg = regions.size();\n";
     oss << "    std::vector<double> chipSum(nQ, 0.0);\n";
     oss << "    std::vector<int> chipCnt(nQ, 0);\n";
-    oss << "    std::vector<std::vector<double>> regSum(nReg, std::vector<double>(nQ, 0.0));\n";
-    oss << "    std::vector<std::vector<double>> regSum2(nReg, std::vector<double>(nQ, 0.0));\n";
+    oss << "    std::vector<std::vector<double>> regMean(nReg, std::vector<double>(nQ, 0.0));\n";
+    oss << "    std::vector<std::vector<double>> regM2(nReg, std::vector<double>(nQ, 0.0));\n";
     oss << "    std::vector<std::vector<int>> regCnt(nReg, std::vector<int>(nQ, 0));\n";
     oss << "    std::vector<TH1D*> regHists(nReg, nullptr);\n";
     oss << "    for (size_t ri = 0; ri < nReg; ++ri) {\n";
     oss << "        regHists[ri] = new TH1D(Form(\"h_reg_%zu\", ri), \";ToT [25 ns BC];" << hist_y_title << "\", 160, 0.0, 16.0);\n";
     oss << "    }\n";
     oss << "    std::vector<TH1D*> multiHists(multiQ.size(), nullptr);\n";
+    oss << "    std::vector<double> mqSum(multiQ.size(), 0.0);\n";
+    oss << "    std::vector<int> mqCnt(multiQ.size(), 0);\n";
     oss << "    for (size_t mi = 0; mi < multiQ.size(); ++mi) {\n";
     oss << "        multiHists[mi] = new TH1D(Form(\"h_mq_%zu\", mi), \";ToT [25 ns BC];" << hist_y_title << "\", 160, 0.0, 16.0);\n";
     oss << "    }\n";
     oss << "    std::vector<double> rowSum(N_ROWS, 0.0), colSum(N_COLS, 0.0);\n";
     oss << "    std::vector<int> rowCnt(N_ROWS, 0), colCnt(N_COLS, 0);\n";
+    oss << "    std::vector<std::vector<double>> regRowSum(nReg, std::vector<double>(N_ROWS, 0.0));\n";
+    oss << "    std::vector<std::vector<int>> regRowCnt(nReg, std::vector<int>(N_ROWS, 0));\n";
+    oss << "    std::vector<std::vector<double>> regColSum(nReg, std::vector<double>(N_COLS, 0.0));\n";
+    oss << "    std::vector<std::vector<int>> regColCnt(nReg, std::vector<int>(N_COLS, 0));\n";
+    oss << "    std::vector<int> deadCols, deadRows;\n";
     oss << "    std::vector<std::vector<double>> pinZOH(pinnedPixels.size(), std::vector<double>(nQ, std::nan(\"\")));\n\n";
 
     oss << "    // Pass 2: stream empirical pixel records\n";
@@ -3423,7 +3566,7 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
     oss << "        if (USE_ZOH) {\n";
     oss << "            double last = 0.0;\n";
     oss << "            for (int k = 0; k < nQ; ++k) {\n";
-    oss << "                if (std::isfinite(pixCurve[k])) last = pixCurve[k];\n";
+    oss << "                if (std::isfinite(pixCurve[k]) && pixCurve[k] >= 0.0) last = pixCurve[k];\n";
     oss << "                pixCurve[k] = hasPos ? last : 0.0;\n";
     oss << "            }\n";
     oss << "        }\n";
@@ -3435,7 +3578,8 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
     oss << "            }\n";
     oss << "        }\n";
     oss << "        if (!hasPos) {\n";
-    oss << "            h2Dead->SetBinContent(bx, by, 1.0);\n";
+    oss << "            deadCols.push_back(col);\n";
+    oss << "            deadRows.push_back(row);\n";
     oss << "            hDeadCol->Fill(col);\n";
     oss << "            hDeadRow->Fill(row);\n";
     oss << "        } else {\n";
@@ -3452,8 +3596,11 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
     oss << "        if (col >= MQ_C0 && col <= MQ_C1 && row >= MQ_R0 && row <= MQ_R1) {\n";
     oss << "            for (size_t mi = 0; mi < multiQ.size(); ++mi) {\n";
     oss << "                int mq = multiQ[mi];\n";
-    oss << "                if (mq >= 0 && mq < nQ && std::isfinite(pixCurve[mq]) && ((INCLUDE_ZERO && pixCurve[mq] >= 0.0) || pixCurve[mq] > 0.0))\n";
+    oss << "                if (mq >= 0 && mq < nQ && std::isfinite(pixCurve[mq]) && ((INCLUDE_ZERO && pixCurve[mq] >= 0.0) || pixCurve[mq] > 0.0)) {\n";
     oss << "                    multiHists[mi]->Fill(pixCurve[mq]);\n";
+    oss << "                    mqSum[mi] += pixCurve[mq];\n";
+    oss << "                    mqCnt[mi]++;\n";
+    oss << "                }\n";
     oss << "            }\n";
     oss << "        }\n";
     oss << "        for (size_t ri = 0; ri < nReg; ++ri) {\n";
@@ -3462,24 +3609,63 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
     oss << "            for (int k = 0; k < nQ; ++k) {\n";
     oss << "                double v = pixCurve[k];\n";
     oss << "                if (std::isfinite(v) && ((INCLUDE_ZERO && v >= 0.0) || v > 0.0)) {\n";
-    oss << "                    regSum[ri][k] += v; regSum2[ri][k] += v * v; regCnt[ri][k]++;\n";
+    oss << "                    regCnt[ri][k]++;\n";
+    oss << "                    double delta = v - regMean[ri][k];\n";
+    oss << "                    regMean[ri][k] += delta / regCnt[ri][k];\n";
+    oss << "                    regM2[ri][k] += delta * (v - regMean[ri][k]);\n";
     oss << "                }\n";
     oss << "            }\n";
-    oss << "            if (std::isfinite(vSel) && ((INCLUDE_ZERO && vSel >= 0.0) || vSel > 0.0)) regHists[ri]->Fill(vSel);\n";
+    oss << "            if (std::isfinite(vSel) && ((INCLUDE_ZERO && vSel >= 0.0) || vSel > 0.0)) {\n";
+    oss << "                regHists[ri]->Fill(vSel);\n";
+    oss << "                regRowSum[ri][row] += vSel; regRowCnt[ri][row]++;\n";
+    oss << "                regColSum[ri][col] += vSel; regColCnt[ri][col]++;\n";
+    oss << "            }\n";
     oss << "        }\n";
     oss << "        for (size_t pi = 0; pi < pinnedPixels.size(); ++pi) {\n";
     oss << "            if (pinnedPixels[pi].first == col && pinnedPixels[pi].second == row) pinZOH[pi] = pixCurve;\n";
     oss << "        }\n";
     oss << "    }\n\n";
 
-    oss << "    const int kColors[6] = {kAzure+2, kRed+1, kGreen+2, kOrange+7, kViolet+1, kCyan+2};\n\n";
+    oss << "    const int kColors[6] = {kAzure+2, kRed+1, kGreen+2, kOrange+7, kViolet+1, kCyan+2};\n";
+    oss << "    auto drawMapOverlays = [&](bool drawDead) {\n";
+    oss << "        if (drawDead && !deadCols.empty()) {\n";
+    oss << "            auto* gDead = new TGraph((int)deadCols.size());\n";
+    oss << "            for (size_t i = 0; i < deadCols.size(); ++i) {\n";
+    oss << "                gDead->SetPoint((int)i, (SWAP_AXES ? deadRows[i] : deadCols[i]) + 0.5,\n";
+    oss << "                                (SWAP_AXES ? deadCols[i] : deadRows[i]) + 0.5);\n";
+    oss << "            }\n";
+    oss << "            gDead->SetMarkerStyle(21); gDead->SetMarkerColor(kRed+1);\n";
+    oss << "            gDead->SetMarkerSize(deadCols.size() <= 60 ? 1.15 : (deadCols.size() <= 400 ? 0.75 : 0.45));\n";
+    oss << "            gDead->Draw(\"P SAME\");\n";
+    oss << "        }\n";
+    oss << "        if (OVERLAY_REGIONS) {\n";
+    oss << "            for (size_t ri = 0; ri < nReg; ++ri) {\n";
+    oss << "                const auto& r = regions[ri];\n";
+    oss << "                double x0 = SWAP_AXES ? r.r0 : r.c0, x1 = SWAP_AXES ? (r.r1 + 1) : (r.c1 + 1);\n";
+    oss << "                double y0 = SWAP_AXES ? r.c0 : r.r0, y1 = SWAP_AXES ? (r.c1 + 1) : (r.r1 + 1);\n";
+    oss << "                auto* bx = new TBox(x0, y0, x1, y1);\n";
+    oss << "                bx->SetFillStyle(0); bx->SetLineColor(kColors[ri % 6]); bx->SetLineWidth(2);\n";
+    oss << "                bx->Draw(\"same\");\n";
+    oss << "            }\n";
+    oss << "        }\n";
+    oss << "        if (OVERLAY_PIXELS) {\n";
+    oss << "            for (size_t pi = 0; pi < pinnedPixels.size(); ++pi) {\n";
+    oss << "                double px = (SWAP_AXES ? pinnedPixels[pi].second : pinnedPixels[pi].first) + 0.5;\n";
+    oss << "                double py = (SWAP_AXES ? pinnedPixels[pi].first : pinnedPixels[pi].second) + 0.5;\n";
+    oss << "                auto* mk = new TMarker(px, py, 29);\n";
+    oss << "                mk->SetMarkerColor(kRed+1); mk->SetMarkerSize(1.5); mk->Draw(\"same\");\n";
+    oss << "            }\n";
+    oss << "        }\n";
+    oss << "    };\n\n";
 
     if (is_sel(PubDiagramId::ChipToTMap)) {
         oss << "    // [01] 2D Whole-Chip ToT Map\n";
         oss << "    {\n";
         oss << "        TCanvas c(\"c01\", \"Chip ToT Map\", W, H);\n";
         oss << "        c.SetRightMargin(0.16);\n";
+        oss << "        if (FIXED_SCALE) { h2ToT->SetMinimum(0.0); h2ToT->SetMaximum(15.0); }\n";
         oss << "        h2ToT->Draw(\"COLZ\");\n";
+        oss << "        drawMapOverlays(OVERLAY_DEAD_TOT);\n";
         oss << "        DrawAtlasHeader(\"" << sub_str_q << "\");\n";
         oss << "        c.SaveAs(\"01_chip_tot_map_root.pdf\");\n";
         oss << "    }\n";
@@ -3490,16 +3676,17 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
         oss << "        TCanvas c(\"c02\", \"Least Charge Map\", W, H);\n";
         oss << "        c.SetRightMargin(0.16);\n";
         oss << "        h2LeastQ->Draw(\"COLZ\");\n";
+        oss << "        drawMapOverlays(false);\n";
         oss << "        DrawAtlasHeader(\"" << sub_str_all << "\");\n";
         oss << "        c.SaveAs(\"02_least_charge_map_root.pdf\");\n";
         oss << "    }\n";
     }
     if (is_sel(PubDiagramId::AlwaysDeadMap)) {
-        oss << "    // [03] 2D Always-Dead Pixels Map\n";
+        oss << "    // [03] 2D Always-Dead Pixels Map (exact coordinates via TGraph)\n";
         oss << "    {\n";
         oss << "        TCanvas c(\"c03\", \"Always-Dead Map\", W, H);\n";
-        oss << "        h2Dead->SetMarkerStyle(21); h2Dead->SetMarkerColor(kRed+1);\n";
-        oss << "        h2Dead->Draw(\"SCAT\");\n";
+        oss << "        h2Dead->Draw(\"AXIS\");\n";
+        oss << "        drawMapOverlays(true);\n";
         oss << "        DrawAtlasHeader(\"" << sub_str_all << "\");\n";
         oss << "        c.SaveAs(\"03_always_dead_map_root.pdf\");\n";
         oss << "    }\n";
@@ -3510,7 +3697,7 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
         oss << "        TCanvas c(\"c04\", \"Mean ToT vs Charge\", W, H);\n";
         oss << "        TMultiGraph mg;\n";
         oss << "        mg.SetTitle(\";Injected Charge [e-];Mean ToT [25 ns BC]\");\n";
-        oss << "        TLegend leg(0.18, 0.72, 0.52, 0.86);\n";
+        oss << "        TLegend leg(0.18, 0.72, 0.56, 0.86);\n";
         oss << "        leg.SetBorderSize(0); leg.SetFillStyle(0);\n";
         oss << "        for (size_t ri = 0; ri < nReg; ++ri) {\n";
         oss << "            auto* g = new TGraphErrors();\n";
@@ -3518,14 +3705,13 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
         oss << "            g->SetMarkerStyle(20 + (int)(ri % 4)); g->SetLineWidth(2);\n";
         oss << "            int pt = 0;\n";
         oss << "            for (int k = 0; k < nQ; ++k) if (regCnt[ri][k] > 0) {\n";
-        oss << "                double m = regSum[ri][k] / regCnt[ri][k];\n";
-        oss << "                double sd = std::sqrt(std::max(0.0, regSum2[ri][k] / regCnt[ri][k] - m * m));\n";
-        oss << "                g->SetPoint(pt, uCharges[k], m);\n";
+        oss << "                double sd = (regCnt[ri][k] > 1) ? std::sqrt(std::max(0.0, regM2[ri][k] / (regCnt[ri][k] - 1))) : 0.0;\n";
+        oss << "                g->SetPoint(pt, uCharges[k], regMean[ri][k]);\n";
         oss << "                g->SetPointError(pt, 0.0, " << (cfg.show_sigma_bars ? "sd" : "0.0") << ");\n";
         oss << "                ++pt;\n";
         oss << "            }\n";
         oss << "            mg.Add(g, \"PL\");\n";
-        oss << "            leg.AddEntry(g, regions[ri].name.c_str(), \"lp\");\n";
+        oss << "            leg.AddEntry(g, Form(\"%s" << (cfg.show_sigma_bars ? " (mean +/- 1 sigma RMS)" : " (mean)") << "\", regions[ri].name.c_str()), \"lp\");\n";
         oss << "        }\n";
         oss << "        mg.Draw(\"A\");\n";
         oss << "        leg.Draw(); DrawAtlasHeader(\"" << sub_str_all << "\");\n";
@@ -3533,21 +3719,29 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
         oss << "    }\n";
     }
     if (is_sel(PubDiagramId::DeltaToTvsCharge) && ctx.visible_regions.size() >= 2) {
-        oss << "    // [05] Empirical Delta <ToT> Difference (Region B - A)\n";
+        oss << "    // [05] Empirical Delta <ToT> Difference (Region B - A) with +/- 1 SE\n";
         oss << "    if (nReg >= 2) {\n";
         oss << "        TCanvas c(\"c05\", \"Delta ToT vs Charge\", W, H);\n";
-        oss << "        auto* g = new TGraph();\n";
+        oss << "        auto* g = new TGraphErrors();\n";
         oss << "        g->SetTitle(\";Injected Charge [e-];Delta <ToT> (B - A) [BC]\");\n";
         oss << "        g->SetLineColor(kRed+1); g->SetMarkerColor(kRed+1); g->SetMarkerStyle(20); g->SetLineWidth(2);\n";
         oss << "        int pt = 0;\n";
         oss << "        for (int k = 0; k < nQ; ++k) if (regCnt[DIFF_A][k] > 0 && regCnt[DIFF_B][k] > 0) {\n";
-        oss << "            double d = (regSum[DIFF_B][k] / regCnt[DIFF_B][k]) - (regSum[DIFF_A][k] / regCnt[DIFF_A][k]);\n";
-        oss << "            g->SetPoint(pt++, uCharges[k], d);\n";
+        oss << "            double d = regMean[DIFF_B][k] - regMean[DIFF_A][k];\n";
+        oss << "            double va = (regCnt[DIFF_A][k] > 1) ? (std::max(0.0, regM2[DIFF_A][k] / (regCnt[DIFF_A][k] - 1)) / regCnt[DIFF_A][k]) : 0.0;\n";
+        oss << "            double vb = (regCnt[DIFF_B][k] > 1) ? (std::max(0.0, regM2[DIFF_B][k] / (regCnt[DIFF_B][k] - 1)) / regCnt[DIFF_B][k]) : 0.0;\n";
+        oss << "            g->SetPoint(pt, uCharges[k], d);\n";
+        oss << "            g->SetPointError(pt, 0.0, std::sqrt(va + vb));\n";
+        oss << "            ++pt;\n";
         oss << "        }\n";
         oss << "        g->Draw(\"APL\");\n";
-        oss << "        TLegend leg(0.55, 0.18, 0.88, 0.30);\n";
+        oss << "        if (nQ >= 2) {\n";
+        oss << "            auto* zline = new TLine(uCharges.front(), 0.0, uCharges.back(), 0.0);\n";
+        oss << "            zline->SetLineStyle(2); zline->SetLineColor(kGray+1); zline->Draw(\"same\");\n";
+        oss << "        }\n";
+        oss << "        TLegend leg(0.50, 0.18, 0.88, 0.30);\n";
         oss << "        leg.SetBorderSize(0); leg.SetFillStyle(0);\n";
-        oss << "        leg.AddEntry(g, Form(\"%s - %s\", regions[DIFF_B].name.c_str(), regions[DIFF_A].name.c_str()), \"lp\");\n";
+        oss << "        leg.AddEntry(g, Form(\"%s - %s (+/- 1 SE)\", regions[DIFF_B].name.c_str(), regions[DIFF_A].name.c_str()), \"lp\");\n";
         oss << "        leg.Draw(); DrawAtlasHeader(\"" << sub_str_all << "\");\n";
         oss << "        c.SaveAs(\"05_delta_tot_vs_charge_root.pdf\");\n";
         oss << "    }\n";
@@ -3589,14 +3783,17 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
         if (cfg.multicharge_split_panels) {
             oss << "        const size_t nP = multiHists.size();\n";
             oss << "        if (nP > 1) {\n";
-            oss << "            const double yTop = 0.90, yBot = 0.11, gap = 0.012;\n";
+            oss << "            const double yTop = 0.865, yBot = 0.11, gap = 0.010;\n";
             oss << "            const double ph = (yTop - yBot - gap * (nP - 1)) / (double)nP;\n";
             oss << "            for (size_t mi = 0; mi < nP; ++mi) {\n";
             oss << "                const double y2 = yTop - mi * (ph + gap);\n";
             oss << "                const double y1 = y2 - ph;\n";
             oss << "                const bool isBot = (mi + 1 == nP);\n";
+            oss << "                const double padY1 = isBot ? 0.0 : y1;\n";
+            oss << "                const double padH = y2 - padY1;\n";
+            oss << "                const double padScale = (padH > 1e-6) ? (ph / padH) : 1.0;\n";
             oss << "                c.cd();\n";
-            oss << "                auto* pad = new TPad(Form(\"p07_%zu\", mi), \"\", 0.0, isBot ? 0.0 : y1, 1.0, y2);\n";
+            oss << "                auto* pad = new TPad(Form(\"p07_%zu\", mi), \"\", 0.0, padY1, 1.0, y2);\n";
             oss << "                pad->SetLeftMargin(0.14); pad->SetRightMargin(0.05);\n";
             oss << "                pad->SetTopMargin(0.0); pad->SetBottomMargin(isBot ? (y1 / y2) : 0.0);\n";
             oss << "                pad->SetGrid(0, 0); pad->SetTickx(1); pad->SetTicky(1); pad->Draw(); pad->cd();\n";
@@ -3604,18 +3801,20 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
             oss << "                h->SetMinimum(0.0); if (gmax > 0.0) h->SetMaximum(gmax * 1.18);\n";
             oss << "                h->SetLineColor(kColors[mi % 6]); h->SetFillColorAlpha(kColors[mi % 6], 0.14); h->SetLineWidth(2);\n";
             oss << "                h->GetYaxis()->SetNdivisions(303); h->GetYaxis()->SetTitle(\"\");\n";
-            oss << "                h->GetYaxis()->SetLabelSize(0.11);\n";
+            oss << "                h->GetYaxis()->SetLabelSize(0.11 * padScale);\n";
             oss << "                if (!isBot) { h->GetXaxis()->SetLabelSize(0.0); h->GetXaxis()->SetTitle(\"\"); }\n";
-            oss << "                else { h->GetXaxis()->SetLabelSize(0.10); h->GetXaxis()->SetTitleSize(0.11); h->GetXaxis()->SetTitle(\"ToT [25 ns BC]\"); }\n";
+            oss << "                else { h->GetXaxis()->SetLabelSize(0.10 * padScale); h->GetXaxis()->SetTitleSize(0.11 * padScale); h->GetXaxis()->SetTitle(\"ToT [25 ns BC]\"); }\n";
             oss << "                h->Draw(\"HIST\");\n";
-            oss << "                TLatex ql; ql.SetNDC(); ql.SetTextFont(62); ql.SetTextSize(0.13); ql.SetTextColor(kColors[mi % 6]);\n";
-            oss << "                const bool onLeft = (h->GetMean() >= 8.5);\n";
+            oss << "                const double exactMean = (mqCnt[mi] > 0) ? (mqSum[mi] / mqCnt[mi]) : h->GetMean();\n";
+            oss << "                TLatex ql; ql.SetNDC(); ql.SetTextFont(62); ql.SetTextSize(0.13 * padScale); ql.SetTextColor(kColors[mi % 6]);\n";
+            oss << "                const bool onLeft = (exactMean >= 8.5);\n";
             oss << "                ql.SetTextAlign(onLeft ? 13 : 33);\n";
-            oss << "                ql.DrawLatex(onLeft ? 0.17 : 0.92, 0.86, Form(\"Q = %.0f e-  (Mean %.2f BC)\", uCharges[multiQ[mi]], h->GetMean()));\n";
+            oss << "                const double yText = 1.0 - 0.14 * padScale;\n";
+            oss << "                ql.DrawLatex(onLeft ? 0.17 : 0.92, yText, Form(\"Q = %.0f e-  (Mean %.2f BC)\", uCharges[multiQ[mi]], exactMean));\n";
             oss << "            }\n";
             oss << "            c.cd();\n";
             oss << "            TLatex yt; yt.SetNDC(); yt.SetTextFont(42); yt.SetTextSize(0.042); yt.SetTextAngle(90); yt.SetTextAlign(33);\n";
-            oss << "            yt.DrawLatex(0.045, 0.90, \"" << hist_y_title << "\");\n";
+            oss << "            yt.DrawLatex(0.045, 0.865, \"" << hist_y_title << "\");\n";
             oss << "            DrawAtlasHeader(\"" << sub_str_all << "\");\n";
             oss << "        } else if (nP == 1) {\n";
             oss << "            if (gmax > 0.0) multiHists[0]->SetMaximum(gmax * 1.25);\n";
@@ -3652,7 +3851,7 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
         oss << "        for (size_t ri = 0; ri < nReg; ++ri) {\n";
         oss << "            auto* gr = new TGraph();\n";
         oss << "            gr->SetLineColor(kColors[ri % 6]); gr->SetLineStyle(7); gr->SetLineWidth(2);\n";
-        oss << "            int pt = 0; for (int k = 0; k < nQ; ++k) if (regCnt[ri][k] > 0) gr->SetPoint(pt++, uCharges[k], regSum[ri][k] / regCnt[ri][k]);\n";
+        oss << "            int pt = 0; for (int k = 0; k < nQ; ++k) if (regCnt[ri][k] > 0) gr->SetPoint(pt++, uCharges[k], regMean[ri][k]);\n";
         oss << "            mg.Add(gr, \"L\"); leg.AddEntry(gr, Form(\"%s Mean\", regions[ri].name.c_str()), \"l\");\n";
         oss << "        }\n";
         oss << "        for (size_t pi = 0; pi < pinnedPixels.size(); ++pi) {\n";
@@ -3669,28 +3868,54 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
         oss << "    }\n";
     }
     if (is_sel(PubDiagramId::RowAverageProfile)) {
-        oss << "    // [09] 1D Row Average Profile\n";
+        oss << "    // [09] 1D Row Average Profile (Whole Chip + Visible Regions)\n";
         oss << "    {\n";
         oss << "        TCanvas c(\"c09\", \"Row Average Profile\", W, H);\n";
-        oss << "        auto* g = new TGraph();\n";
-        oss << "        g->SetTitle(\";Row Index;Row-Averaged ToT [25 ns BC]\");\n";
-        oss << "        g->SetLineColor(kAzure+2); g->SetLineWidth(2);\n";
-        oss << "        int pt = 0;\n";
-        oss << "        for (int r = 0; r < N_ROWS; ++r) if (rowCnt[r] > 0) g->SetPoint(pt++, r, rowSum[r] / rowCnt[r]);\n";
-        oss << "        g->Draw(\"AL\"); DrawAtlasHeader(\"" << sub_str_q << "\");\n";
+        oss << "        TMultiGraph mg;\n";
+        oss << "        mg.SetTitle(\";Row Index;Row-Averaged ToT [25 ns BC]\");\n";
+        oss << "        TLegend leg(0.62, 0.72, 0.91, 0.86);\n";
+        oss << "        leg.SetBorderSize(0); leg.SetFillStyle(0);\n";
+        oss << "        auto* gChip = new TGraph();\n";
+        oss << "        gChip->SetLineColor(kGray+3); gChip->SetLineWidth(2);\n";
+        oss << "        { int pt = 0; for (int r = 0; r < N_ROWS; ++r) if (rowCnt[r] > 0) gChip->SetPoint(pt++, r, rowSum[r] / rowCnt[r]); }\n";
+        oss << "        mg.Add(gChip, \"L\"); leg.AddEntry(gChip, \"Whole Chip\", \"l\");\n";
+        oss << "        for (size_t ri = 0; ri < nReg; ++ri) {\n";
+        oss << "            auto* gr = new TGraph();\n";
+        oss << "            gr->SetLineColor(kColors[ri % 6]); gr->SetLineWidth(2);\n";
+        oss << "            int pt = 0; for (int r = 0; r < N_ROWS; ++r) if (regRowCnt[ri][r] > 0) gr->SetPoint(pt++, r, regRowSum[ri][r] / regRowCnt[ri][r]);\n";
+        oss << "            if (pt > 0) { mg.Add(gr, \"L\"); leg.AddEntry(gr, regions[ri].name.c_str(), \"l\"); }\n";
+        oss << "        }\n";
+        oss << "        mg.Draw(\"A\"); leg.Draw(); DrawAtlasHeader(\"" << sub_str_q << "\");\n";
         oss << "        c.SaveAs(\"09_row_average_profile_root.pdf\");\n";
         oss << "    }\n";
     }
     if (is_sel(PubDiagramId::ColAverageProfile)) {
-        oss << "    // [10] 1D Column Average Profile\n";
+        oss << "    // [10] 1D Column Average Profile (Whole Chip + Visible Regions)\n";
         oss << "    {\n";
         oss << "        TCanvas c(\"c10\", \"Col Average Profile\", W, H);\n";
-        oss << "        auto* g = new TGraph();\n";
-        oss << "        g->SetTitle(\";Column Index;Column-Averaged ToT [25 ns BC]\");\n";
-        oss << "        g->SetLineColor(kAzure+2); g->SetLineWidth(2);\n";
-        oss << "        int pt = 0;\n";
-        oss << "        for (int col = 0; col < N_COLS; ++col) if (colCnt[col] > 0) g->SetPoint(pt++, col, colSum[col] / colCnt[col]);\n";
-        oss << "        g->Draw(\"AL\"); DrawAtlasHeader(\"" << sub_str_q << "\");\n";
+        oss << "        TMultiGraph mg;\n";
+        oss << "        mg.SetTitle(\";Column Index;Column-Averaged ToT [25 ns BC]\");\n";
+        oss << "        TLegend leg(0.62, 0.72, 0.91, 0.86);\n";
+        oss << "        leg.SetBorderSize(0); leg.SetFillStyle(0);\n";
+        oss << "        double ymin = 1e9, ymax = -1e9;\n";
+        oss << "        auto* gChip = new TGraph();\n";
+        oss << "        gChip->SetLineColor(kGray+3); gChip->SetLineWidth(2);\n";
+        oss << "        { int pt = 0; for (int col = 0; col < N_COLS; ++col) if (colCnt[col] > 0) { double v = colSum[col] / colCnt[col]; gChip->SetPoint(pt++, col, v); ymin = std::min(ymin, v); ymax = std::max(ymax, v); } }\n";
+        oss << "        mg.Add(gChip, \"L\"); leg.AddEntry(gChip, \"Whole Chip\", \"l\");\n";
+        oss << "        for (size_t ri = 0; ri < nReg; ++ri) {\n";
+        oss << "            auto* gr = new TGraph();\n";
+        oss << "            gr->SetLineColor(kColors[ri % 6]); gr->SetLineWidth(2);\n";
+        oss << "            int pt = 0; for (int col = 0; col < N_COLS; ++col) if (regColCnt[ri][col] > 0) { double v = regColSum[ri][col] / regColCnt[ri][col]; gr->SetPoint(pt++, col, v); ymin = std::min(ymin, v); ymax = std::max(ymax, v); }\n";
+        oss << "            if (pt > 0) { mg.Add(gr, \"L\"); leg.AddEntry(gr, regions[ri].name.c_str(), \"l\"); }\n";
+        oss << "        }\n";
+        oss << "        if (ymin < ymax) { double sp = std::max(0.2, ymax - ymin); mg.SetMinimum(std::max(0.0, ymin - 0.14 * sp)); mg.SetMaximum(ymax + 0.24 * sp); }\n";
+        oss << "        mg.Draw(\"A\");\n";
+        oss << "        if (REF_COL >= 0 && REF_COL < N_COLS && ymin < ymax) {\n";
+        oss << "            double sp = std::max(0.2, ymax - ymin);\n";
+        oss << "            auto* rline = new TLine(REF_COL, std::max(0.0, ymin - 0.14 * sp), REF_COL, ymax + 0.24 * sp);\n";
+        oss << "            rline->SetLineColor(kRed+1); rline->SetLineStyle(2); rline->SetLineWidth(2); rline->Draw(\"same\");\n";
+        oss << "        }\n";
+        oss << "        leg.Draw(); DrawAtlasHeader(\"" << sub_str_q << "\");\n";
         oss << "        c.SaveAs(\"10_col_average_profile_root.pdf\");\n";
         oss << "    }\n";
     }
@@ -3789,13 +4014,9 @@ PubExportResult export_publication_diagrams(
 
     bool want_png = cfg.export_png;
 #ifdef _WIN32
-    std::unique_ptr<GdiplusSession> gdip;
-    if (want_png) {
-        gdip = std::make_unique<GdiplusSession>();
-        if (!gdip->active) {
-            res.warnings.push_back("Failed to initialize Windows GDI+; PNG export skipped.");
-            want_png = false;
-        }
+    if (want_png && !ensure_gdiplus_started()) {
+        res.warnings.push_back("Failed to initialize Windows GDI+; PNG export skipped.");
+        want_png = false;
     }
 #else
     if (want_png) {

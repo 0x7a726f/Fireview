@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(Fireview VERSION 1.4.2 LANGUAGES C CXX)
+project(Fireview VERSION 1.4.3 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -30,33 +30,24 @@ set(FIREVIEW_SOURCES
     "${IMPLOT_DIR}/implot_items.cpp"
 )
 
-if(WIN32)
-    list(APPEND FIREVIEW_SOURCES
-        src/itk_gpu_dx11.cpp
-        "${IMGUI_DIR}/backends/imgui_impl_win32.cpp"
-        "${IMGUI_DIR}/backends/imgui_impl_dx11.cpp"
-        resources/fireview.rc
-    )
-    add_executable(Fireview WIN32 ${FIREVIEW_SOURCES})
-    target_link_libraries(Fireview PRIVATE
-        d3d11 dxgi d3dcompiler user32 gdi32 gdiplus ole32 comdlg32 shell32
-    )
-    if(MSVC)
-        target_compile_options(Fireview PRIVATE /O2 /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS)
-        set_target_properties(Fireview PROPERTIES LINK_FLAGS "/ENTRY:mainCRTStartup")
-    else()
-        target_compile_options(Fireview PRIVATE -O3 -Wall -Wextra)
-    endif()
+if(NOT WIN32)
+    message(FATAL_ERROR "Fireview's native GUI currently requires Windows (Win32 + DirectX 11).")
+endif()
+
+list(APPEND FIREVIEW_SOURCES
+    src/itk_gpu_dx11.cpp
+    "${IMGUI_DIR}/backends/imgui_impl_win32.cpp"
+    "${IMGUI_DIR}/backends/imgui_impl_dx11.cpp"
+    resources/fireview.rc
+)
+add_executable(Fireview WIN32 ${FIREVIEW_SOURCES})
+target_link_libraries(Fireview PRIVATE
+    d3d11 dxgi d3dcompiler user32 gdi32 gdiplus ole32 comdlg32 shell32
+)
+if(MSVC)
+    target_compile_options(Fireview PRIVATE /O2 /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS)
+    set_target_properties(Fireview PROPERTIES LINK_FLAGS "/ENTRY:mainCRTStartup")
 else()
-    find_package(OpenGL REQUIRED)
-    find_package(glfw3 REQUIRED)
-    find_package(Threads REQUIRED)
-    list(APPEND FIREVIEW_SOURCES
-        "${IMGUI_DIR}/backends/imgui_impl_glfw.cpp"
-        "${IMGUI_DIR}/backends/imgui_impl_opengl3.cpp"
-    )
-    add_executable(Fireview ${FIREVIEW_SOURCES})
-    target_link_libraries(Fireview PRIVATE OpenGL::GL glfw Threads::Threads ${CMAKE_DL_LIBS})
     target_compile_options(Fireview PRIVATE -O3 -Wall -Wextra)
 endif()
 
