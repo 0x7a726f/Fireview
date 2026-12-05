@@ -1721,7 +1721,7 @@ void render_chip_tot_map(PubCanvas& cv, const ITKDataset& ds,
         s0.rows.push_back({"Median", sp.has_value ? (fmt_fixed(sp.median, 3) + " BC") : "N/A"});
         s0.rows.push_back({"Min / Max", sp.has_value ? (fmt_fixed(sp.min_val, 2) + " / " + fmt_fixed(sp.max_val, 2)) : "N/A"});
         if (st.hist_overflow > 0) {
-            s0.rows.push_back({"Overflow (>16 BC)", fmt_int_commas(st.hist_overflow)});
+            s0.rows.push_back({"Overflow (>=16 BC)", fmt_int_commas(st.hist_overflow)});
         }
         s0.rows.push_back({"Always-Dead", fmt_int_commas(info.total_dead_pixels)});
         secs.push_back(std::move(s0));
@@ -2530,7 +2530,7 @@ void render_region_tot_dist(PubCanvas& cv, const ITKDataset& ds,
                 sec.rows.push_back({"Active (present)", fmt_fixed(sp.present_active_pct, 2) + " %"});
             }
             if (dc.hist_overflow > 0) {
-                sec.rows.push_back({"Overflow (>16 BC)", fmt_int_commas(dc.hist_overflow)});
+                sec.rows.push_back({"Overflow (>=16 BC)", fmt_int_commas(dc.hist_overflow)});
             }
             secs.push_back(std::move(sec));
         }
@@ -2741,7 +2741,7 @@ void render_multicharge_tot_dist(PubCanvas& cv, const ITKDataset& ds,
                 sec.rows.push_back({"Active (present)", fmt_fixed(sp.present_active_pct, 2) + " %"});
             }
             if (at_q[i].hist_overflow > 0) {
-                sec.rows.push_back({"Overflow (>16 BC)", fmt_int_commas(at_q[i].hist_overflow)});
+                sec.rows.push_back({"Overflow (>=16 BC)", fmt_int_commas(at_q[i].hist_overflow)});
             }
             secs.push_back(std::move(sec));
         }
@@ -2885,11 +2885,14 @@ void render_pixel_vs_region_traces(PubCanvas& cv, const ITKDataset& ds,
         }
 
         const std::string coord_str = "(" + std::to_string(pr.col) + ", " + std::to_string(pr.row) + ")";
+        const std::string coord_compact = "(" + std::to_string(pr.col) + "," + std::to_string(pr.row) + ")";
         const std::string& custom_lbl = ctx.pinned_pixels[pi].label;
         LegendItem li{};
-        if (custom_lbl.empty() || custom_lbl.find(coord_str) == std::string::npos) {
+        if (custom_lbl.empty() || custom_lbl == coord_compact || custom_lbl == coord_str) {
             li.label = "Pixel " + coord_str;
-            if (!custom_lbl.empty()) li.label += " " + custom_lbl;
+        } else if (custom_lbl.find(coord_str) == std::string::npos &&
+                   custom_lbl.find(coord_compact) == std::string::npos) {
+            li.label = "Pixel " + coord_str + " " + custom_lbl;
         } else {
             li.label = custom_lbl;
         }
@@ -3380,7 +3383,7 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
     const auto eff_regs = get_effective_visible_regions(ds, ctx);
     const auto multi_q = resolve_multicharge_indices(ds, ctx);
     const std::string src_file = root_escape(info.source_path.empty() ? info.filename : info.source_path);
-    const std::string exp_tag = root_escape(cfg.experiment_tag.empty() ? "ATLAS" : cfg.experiment_tag);
+    const std::string exp_tag = root_escape(cfg.experiment_tag);
     const std::string stat_tag = root_escape(cfg.status_tag);
     const std::string sub_str_q = root_escape(build_auto_subtitle(ds, cfg, ctx, true));
     const std::string sub_str_all = root_escape(build_auto_subtitle(ds, cfg, ctx, false));
@@ -3415,6 +3418,7 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
     oss << "#include <algorithm>\n";
     oss << "#include <cmath>\n";
     oss << "#include <iostream>\n";
+    oss << "#include <limits>\n";
     oss << "#include <map>\n";
     oss << "#include <memory>\n";
     oss << "#include <string>\n";
@@ -3609,10 +3613,15 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
     oss << "    std::vector<std::vector<double>> regColSum(nReg, std::vector<double>(N_COLS, 0.0));\n";
     oss << "    std::vector<std::vector<int>> regColCnt(nReg, std::vector<int>(N_COLS, 0));\n";
     oss << "    std::vector<int> deadCols, deadRows;\n";
-    oss << "    std::vector<uint8_t> pixSeen(TOTAL_PIXELS, 0);\n";
-    oss << "    std::vector<std::vector<double>> pinZOH(pinnedPixels.size(), std::vector<double>(nQ, std::nan(\"\")));\n\n";
+    oss << "    std::vector<float> pixRaw((size_t)TOTAL_PIXELS * (size_t)nQ, std::numeric_limits<float>::quiet_NaN());\n";
+    oss << "    std::vector<std::vector<double>> pinZOH(pinnedPixels.size(), std::vector<double>(nQ, std::nan(\"\")));\n";
+    oss << "    if (INCLUDE_ZERO) {\n";
+    oss << "        for (int bx = 1; bx <= NX; ++bx) {\n";
+    oss << "            for (int by = 1; by <= NY; ++by) h2ToT->SetBinContent(bx, by, -1.0);\n";
+    oss << "        }\n";
+    oss << "    }\n\n";
 
-    oss << "    // Pass 2: stream empirical pixel records\n";
+    oss << "    // Pass 2A: stream empirical pixel records (last-entry-wins on duplicate pixID)\n";
     oss << "    const bool hasPixID = (tree->GetBranch(\"pixID\") != nullptr);\n";
     oss << "    TTreeReader r2(tree);\n";
     oss << "    TTreeReaderValue<std::vector<double>> charges(r2, \"charges\");\n";
@@ -3632,34 +3641,41 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
     oss << "        mean += delta / cnt;\n";
     oss << "        m2 += delta * (x - mean);\n";
     oss << "    };\n";
-    oss << "    std::vector<double> pixCurve(nQ, std::nan(\"\"));\n";
     oss << "    long long entryIdx = 0;\n";
     oss << "    while (r2.Next()) {\n";
     oss << "        long long pid = hasPixID ? (long long)(**pixIDVal) : entryIdx;\n";
     oss << "        ++entryIdx;\n";
-    oss << "        if (pid < 0 || pid >= TOTAL_PIXELS || pixSeen[(size_t)pid]) continue;\n";
-    oss << "        pixSeen[(size_t)pid] = 1;\n";
-    oss << "        const int col = (int)(pid / N_ROWS);\n";
-    oss << "        const int row = (int)(pid % N_ROWS);\n";
-    oss << "        const int bx = (SWAP_AXES ? row : col) + 1;\n";
-    oss << "        const int by = (SWAP_AXES ? col : row) + 1;\n";
+    oss << "        if (pid < 0 || pid >= TOTAL_PIXELS) continue;\n";
+    oss << "        float* rawSlice = &pixRaw[(size_t)pid * (size_t)nQ];\n";
+    oss << "        for (int k = 0; k < nQ; ++k) rawSlice[k] = std::numeric_limits<float>::quiet_NaN();\n";
     oss << "        const auto& cv = *charges;\n";
     oss << "        const auto& tv = *tots;\n";
     oss << "        const size_t len = std::min(cv.size(), tv.size());\n";
-    oss << "        std::fill(pixCurve.begin(), pixCurve.end(), std::nan(\"\"));\n";
-    oss << "        bool hasPos = false;\n";
-    oss << "        double leastQ = std::nan(\"\");\n";
     oss << "        for (size_t i = 0; i < len; ++i) {\n";
     oss << "            int qk = findQIdx(cv[i]);\n";
     oss << "            if (qk >= 0 && std::isfinite(tv[i])) {\n";
-    oss << "                pixCurve[qk] = tv[i];\n";
+    oss << "                rawSlice[qk] = (float)tv[i];\n";
     oss << "            }\n";
     oss << "        }\n";
+    oss << "    }\n\n";
+
+    oss << "    // Pass 2B: aggregate over full 0..TOTAL_PIXELS matrix (includes unseen pixIDs)\n";
+    oss << "    std::vector<double> pixCurve(nQ, std::nan(\"\"));\n";
+    oss << "    double minLeastQ = 1e30, maxLeastQ = -1e30;\n";
+    oss << "    for (int pid = 0; pid < TOTAL_PIXELS; ++pid) {\n";
+    oss << "        const float* rawSlice = &pixRaw[(size_t)pid * (size_t)nQ];\n";
+    oss << "        const int col = pid / N_ROWS;\n";
+    oss << "        const int row = pid % N_ROWS;\n";
+    oss << "        const int bx = (SWAP_AXES ? row : col) + 1;\n";
+    oss << "        const int by = (SWAP_AXES ? col : row) + 1;\n";
+    oss << "        bool hasPos = false;\n";
+    oss << "        double leastQ = std::nan(\"\");\n";
     oss << "        for (int k = 0; k < nQ; ++k) {\n";
-    oss << "            if (std::isfinite(pixCurve[k]) && pixCurve[k] > 0.0) {\n";
+    oss << "            const float rv = rawSlice[k];\n";
+    oss << "            pixCurve[k] = std::isfinite(rv) ? (double)rv : std::nan(\"\");\n";
+    oss << "            if (!hasPos && std::isfinite(rv) && rv > 0.0f) {\n";
     oss << "                hasPos = true;\n";
     oss << "                leastQ = uCharges[k];\n";
-    oss << "                break;\n";
     oss << "            }\n";
     oss << "        }\n";
     oss << "        if (USE_ZOH) {\n";
@@ -3681,8 +3697,10 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
     oss << "            deadRows.push_back(row);\n";
     oss << "            hDeadCol->Fill(col);\n";
     oss << "            hDeadRow->Fill(row);\n";
-    oss << "        } else {\n";
+    oss << "        } else if (std::isfinite(leastQ) && leastQ >= 0.0) {\n";
     oss << "            h2LeastQ->SetBinContent(bx, by, leastQ);\n";
+    oss << "            if (leastQ < minLeastQ) minLeastQ = leastQ;\n";
+    oss << "            if (leastQ > maxLeastQ) maxLeastQ = leastQ;\n";
     oss << "        }\n";
     oss << "        const double vSel = pixCurve[qIdx];\n";
     oss << "        if (std::isfinite(vSel) && vSel >= 0.0) {\n";
@@ -3772,7 +3790,8 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
         oss << "        TCanvas c(\"c01\", \"Chip ToT Map\", W, H);\n";
         oss << "        c.SetRightMargin(0.16);\n";
         oss << "        if (FIXED_SCALE) { h2ToT->SetMinimum(0.0); h2ToT->SetMaximum(15.0); }\n";
-        oss << "        h2ToT->Draw(\"COLZ\");\n";
+        oss << "        else if (INCLUDE_ZERO) { h2ToT->SetMinimum(0.0); }\n";
+        oss << "        h2ToT->Draw(INCLUDE_ZERO ? \"COLZ0\" : \"COLZ\");\n";
         oss << "        drawMapOverlays(OVERLAY_DEAD_TOT);\n";
         oss << "        DrawAtlasHeader(\"" << sub_str_q << "\");\n";
         oss << "        c.SaveAs(\"01_chip_tot_map_root.pdf\");\n";
@@ -3783,6 +3802,10 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
         oss << "    {\n";
         oss << "        TCanvas c(\"c02\", \"Turn-on Q Map\", W, H);\n";
         oss << "        c.SetRightMargin(0.16);\n";
+        oss << "        if (maxLeastQ >= minLeastQ) {\n";
+        oss << "            h2LeastQ->SetMinimum(minLeastQ);\n";
+        oss << "            h2LeastQ->SetMaximum(maxLeastQ > minLeastQ ? maxLeastQ : minLeastQ + 1.0);\n";
+        oss << "        }\n";
         oss << "        h2LeastQ->Draw(\"COLZ\");\n";
         oss << "        drawMapOverlays(false);\n";
         oss << "        DrawAtlasHeader(\"" << sub_str_all << "\");\n";

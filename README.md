@@ -22,7 +22,7 @@ It includes a built-in C++ `.root` reader and memory-mapped cache.
 - Region selection and comparison with free X/Y zoom, mean, median, standard deviation, active/dead counts, active pixel fraction, overlap-aware statistical standard error, and 0.1-BC histograms.
 - Pixel inspector for pinning coordinates (`Col`, `Row`, or `pixID`) against regions or the whole chip with empirical pull [RMS] metrics.
 - Dead-pixel analysis with column/row histograms and CSV export.
-- Unified Export tab for CSV data tables and batch figures as PNG, SVG, or CERN ROOT `.C` macros (no fit functions).
+- Unified Export tab for CSV data tables and batch figures as PNG, SVG, or CERN ROOT `.C` macros.
 
 ---
 
@@ -38,10 +38,10 @@ build\Fireview.exe
 ### Windows release package
 
 ```bat
-package_release.bat v1.5.0
+package_release.bat v1.5.1
 ```
 
-This creates `dist\Fireview_v1.5.0_win64.zip` (v1.5.0 removes the lower Delta SE plot, adds exact overlap-aware statistical SE and Welford accumulators, merges Export/CSV workflows, adds full Unicode Win32 path support and HiDPI scaling, and hardens reader/GPU bounds checking).
+This creates `dist\Fireview_v1.5.1_win64.zip` (v1.5.1 fixes incremental charge-scrubbing overlap SE parity, ROOT macro `pixID`/empty-experiment/`c01`/`c02` parity, Figure 08 legend deduplication, overflow boundary labels, HiDPI scaling across tables and plots, and narrow-split text wrapping).
 
 ### CMake (Windows Win32 / DirectX 11)
 

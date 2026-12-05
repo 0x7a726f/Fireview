@@ -698,7 +698,6 @@ bool extract_root_in_process(const std::string& root_path, const std::string& ou
             const auto& cvec = *charges_val;
             const auto& tvec = *tots_val;
             const size_t len = (std::min)(cvec.size(), tvec.size());
-            if (len == 0) continue;
 
             // Reset pixel slice on duplicate pixID (last entry wins, matching built-in reader)
             for (uint32_t k = 0; k < n_charges; ++k) {
