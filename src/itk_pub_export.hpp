@@ -34,13 +34,13 @@ struct PubDiagramMeta {
 inline const PubDiagramMeta& get_pub_diagram_meta(PubDiagramId id) {
     static const PubDiagramMeta kMeta[static_cast<int>(PubDiagramId::COUNT)] = {
         {PubDiagramId::ChipToTMap,          "2D Whole-Chip ToT Map @ Selected Q",     "01_chip_tot_map",          "2D Maps",     "400x384 spatial ToT heatmap at the selected injected charge with colorbar and optional overlays."},
-        {PubDiagramId::LeastChargeMap,      "2D Least Charge (ToT > 0) Turn-On Map",  "02_least_charge_map",      "2D Maps",     "Minimum injected charge yielding ToT > 0 across all 153,600 pixels."},
+        {PubDiagramId::LeastChargeMap,      "2D Turn-on Q (ToT > 0) Map",             "02_least_charge_map",      "2D Maps",     "Lowest calibration charge step yielding ToT > 0 across all pixels (not S-curve 50% threshold)."},
         {PubDiagramId::AlwaysDeadMap,       "2D Always-Dead Pixels Map (ToT = 0)",    "03_always_dead_map",       "2D Maps",     "Locations of permanently dead pixels (ToT = 0 across all pulses) with coordinate labels when N <= 40."},
-        {PubDiagramId::MeanToTvsCharge,     "Mean ToT vs Injected Charge (Regions)",  "04_mean_tot_vs_charge",    "Regions",     "Empirical Mean ToT across all charges for visible regions with +/-1 sigma error bars (no fits)."},
-        {PubDiagramId::DeltaToTvsCharge,    "Delta <ToT> Difference (Region B - A)",  "05_delta_tot_vs_charge",   "Regions",     "Empirical section difference Delta<ToT> = Mean(B) - Mean(A) vs charge with unobstructed legend."},
+        {PubDiagramId::MeanToTvsCharge,     "Mean ToT vs Injected Charge (Regions)",  "04_mean_tot_vs_charge",    "Regions",     "Empirical Mean ToT across all charges for visible regions with +/-1 sigma (RMS) spread bars."},
+        {PubDiagramId::DeltaToTvsCharge,    "Delta <ToT> Difference (Region B - A)",  "05_delta_tot_vs_charge",   "Regions",     "Empirical region difference Delta<ToT> = Mean(B) - Mean(A) vs charge with propagated statistical SE."},
         {PubDiagramId::RegionToTDist,       "ToT Distributions (0.1 BC) - Regions",   "06_region_tot_dist",       "Histograms",  "Overlaid 0.1-BC step histograms comparing visible regions at the selected charge."},
         {PubDiagramId::MultiChargeToTDist,  "Multi-Charge ToT Distributions (0.1 BC)","07_multicharge_tot_dist",  "Histograms",  "Small-multiple 0.1-BC ToT distributions across selected charges with shared X/Y axes (or overlaid)."},
-        {PubDiagramId::PixelVsRegionTraces, "Specific Pixel(s) vs Region Traces",     "08_pixel_vs_region",       "Pixels",      "Pinned pixel empirical ToT vs charge traces overlaid on visible region / chip averages (no fits)."},
+        {PubDiagramId::PixelVsRegionTraces, "Specific Pixel(s) vs Region Traces",     "08_pixel_vs_region",       "Pixels",      "Pinned pixel empirical ToT vs charge traces overlaid on visible region and chip averages."},
         {PubDiagramId::RowAverageProfile,   "1D Row Average Profile (384 Rows)",      "09_row_average_profile",   "Profiles",    "Row-averaged ToT across all 384 rows at the selected charge."},
         {PubDiagramId::ColAverageProfile,   "1D Column Average Profile (400 Cols)",   "10_col_average_profile",   "Profiles",    "Column-averaged ToT across all 400 columns at the selected charge."},
         {PubDiagramId::DeadSpatialProfiles, "Always-Dead Pixels per Column & Row",    "11_dead_spatial_profiles", "Dead Pixels", "Two-panel spatial distribution of permanently dead pixels projected onto Columns and Rows."}
@@ -51,33 +51,33 @@ inline const PubDiagramMeta& get_pub_diagram_meta(PubDiagramId id) {
 }
 
 struct PubExportConfig {
-    // Which specific diagrams to export
+    // Which specific diagrams to export (core 4 checked by default)
     bool selected[static_cast<int>(PubDiagramId::COUNT)] = {
-        true, false, true, true, true, true, false, false, false, true, false
+        true, false, false, true, true, true, false, false, false, false, false
     };
 
     // Output formats
     bool export_png = true;         // Native antialiased GDI+ PNG (Win32)
     bool export_svg = true;         // Pure C++17 vector SVG (cross-platform)
-    bool export_root_macro = false; // Selective ATLASStyle CERN ROOT .C macro (zero fits)
+    bool export_root_macro = false; // Standalone empirical CERN ROOT .C macro
 
-    // CERN / ATLAS Publication Template Settings
+    // Empirical Figure Export Settings
     int width_px = 1800;            // 1200x800 (Slide), 1800x1200 (Pub), 2400x1600 (300 DPI Print)
     int height_px = 1200;
     bool show_atlas_header = true;
-    std::string experiment_tag = "ATLAS";       // Bold italic stamp (e.g., ATLAS)
-    std::string status_tag = "Internal";        // Regular stamp (Internal / Preliminary / Work in Progress)
-    std::string subtitle = "";                  // Optional custom line; auto-populated from dataset if empty
-    bool stats_outside = true;                  // Place empirical summary box cleanly outside plot frame
-    bool overlay_regions_on_maps = true;        // Draw visible ROI boxes on 2D maps
-    bool overlay_pixels_on_maps = true;         // Draw pinned pixel crosshairs on 2D maps
-    bool overlay_dead_on_tot = false;           // Overlay always-dead markers on 2D ToT map
-    bool show_dead_labels = true;               // Draw (col,row) labels on Always-Dead map when N <= 40
-    bool show_sigma_bars = true;                // Show +/-1 sigma error bars on Mean ToT vs Charge
-    bool hist_as_density = true;                // Probability density vs raw counts on histograms
-    bool multicharge_split_panels = true;       // Split Multi-Charge ToT into stacked mini-panels with identical X/Y axes
-    bool show_col250_guide = false;             // Dashed vertical reference line on 1D Column Average profile (default OFF)
-    int  ref_col = 250;                         // Reference column index when show_col250_guide is enabled
+    std::string experiment_tag = "ITkPixV2";         // Bold italic stamp (empty = omit)
+    std::string status_tag = "Work in Progress";     // Status label (Work in Progress / Internal / Preliminary / etc.)
+    std::string subtitle = "";                       // Optional custom line; auto-populated from dataset if empty
+    bool stats_outside = true;                       // Place empirical summary box cleanly outside plot frame
+    bool overlay_regions_on_maps = true;             // Draw visible ROI boxes on 2D maps
+    bool overlay_pixels_on_maps = true;              // Draw pinned pixel crosshairs on 2D maps
+    bool overlay_dead_on_tot = false;                // Overlay always-dead markers on 2D ToT map
+    bool show_dead_labels = true;                    // Draw (col,row) labels on Always-Dead map when N <= 40
+    bool show_sigma_bars = true;                     // Show +/-1 sigma (RMS) spread bars on Mean ToT vs Charge
+    bool hist_as_density = true;                     // Probability density vs raw counts on histograms
+    bool multicharge_split_panels = true;            // Split Multi-Charge ToT into stacked mini-panels with identical X/Y axes
+    bool show_col250_guide = false;                  // Dashed vertical reference column guide on 1D Column profile (default OFF)
+    int  ref_col = 200;                              // Reference column index when guide is enabled
 };
 
 struct PubExportContext {

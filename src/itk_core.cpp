@@ -42,6 +42,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <limits>
@@ -55,20 +56,40 @@
 
 namespace itk {
 
+#ifdef _WIN32
+std::wstring utf8_to_wide_path(const std::string& s) {
+    if (s.empty()) return {};
+    int needed = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    if (needed <= 0) {
+        std::wstring fallback;
+        fallback.reserve(s.size());
+        for (unsigned char ch : s) fallback.push_back(static_cast<wchar_t>(ch));
+        return fallback;
+    }
+    std::wstring w(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), &w[0], needed);
+    return w;
+}
+
+std::string wide_to_utf8_path(const std::wstring& w) {
+    if (w.empty()) return {};
+    int needed = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return {};
+    std::string out(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), &out[0], needed, nullptr, nullptr);
+    return out;
+}
+#endif
+
 namespace {
 
-// Precomputed exact histogram bin edges matching np.linspace(0.0, 16.0, 161)
-struct HistEdgeTable {
-    double edges[HIST_BINS + 1];
-    HistEdgeTable() {
-        for (int i = 0; i <= HIST_BINS; ++i) {
-            edges[i] = (static_cast<double>(i) * (HIST_MAX - HIST_MIN)) /
-                       static_cast<double>(HIST_BINS) + HIST_MIN;
-        }
-    }
-};
-
-static const HistEdgeTable kHistEdgeTable{};
+void remove_file_utf8(const std::string& p) {
+#ifdef _WIN32
+    DeleteFileW(utf8_to_wide_path(p).c_str());
+#else
+    std::remove(p.c_str());
+#endif
+}
 
 std::string to_lower_ascii(const std::string& s) {
     std::string out = s;
@@ -122,7 +143,7 @@ std::string path_join(const std::string& a, const std::string& b) {
 
 bool file_exists(const std::string& p) {
 #ifdef _WIN32
-    DWORD attr = GetFileAttributesA(p.c_str());
+    DWORD attr = GetFileAttributesW(utf8_to_wide_path(p).c_str());
     return (attr != INVALID_FILE_ATTRIBUTES) && ((attr & FILE_ATTRIBUTE_DIRECTORY) == 0);
 #else
     struct stat st{};
@@ -132,7 +153,7 @@ bool file_exists(const std::string& p) {
 
 bool dir_exists(const std::string& p) {
 #ifdef _WIN32
-    DWORD attr = GetFileAttributesA(p.c_str());
+    DWORD attr = GetFileAttributesW(utf8_to_wide_path(p).c_str());
     return (attr != INVALID_FILE_ATTRIBUTES) && ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
 #else
     struct stat st{};
@@ -143,13 +164,13 @@ bool dir_exists(const std::string& p) {
 bool ensure_directory(const std::string& p) {
     if (dir_exists(p)) return true;
 #ifdef _WIN32
-    if (CreateDirectoryA(p.c_str(), nullptr) != 0) return true;
+    const std::wstring wp = utf8_to_wide_path(p);
+    if (CreateDirectoryW(wp.c_str(), nullptr) != 0) return true;
     DWORD err = GetLastError();
     if (err == ERROR_ALREADY_EXISTS) return dir_exists(p);
-    // Try creating parent first
     std::string parent = path_dirname(p);
     if (!parent.empty() && parent != p && ensure_directory(parent)) {
-        return (CreateDirectoryA(p.c_str(), nullptr) != 0) || dir_exists(p);
+        return (CreateDirectoryW(wp.c_str(), nullptr) != 0) || dir_exists(p);
     }
     return false;
 #else
@@ -171,16 +192,20 @@ bool is_dir_writable(const std::string& dir) {
 #endif
     const std::string probe = path_join(dir, ".fireview_write_test_" + std::to_string(pid) + ".tmp");
     {
+#ifdef _WIN32
+        std::ofstream ofs(std::filesystem::path(utf8_to_wide_path(probe)), std::ios::binary | std::ios::trunc);
+#else
         std::ofstream ofs(probe.c_str(), std::ios::binary | std::ios::trunc);
+#endif
         if (!ofs) return false;
         ofs.put('1');
         if (!ofs.good()) {
             ofs.close();
-            std::remove(probe.c_str());
+            remove_file_utf8(probe);
             return false;
         }
     }
-    std::remove(probe.c_str());
+    remove_file_utf8(probe);
     return true;
 }
 
@@ -188,14 +213,14 @@ std::string resolve_writable_cache_dir(const std::string& app_dir) {
     std::vector<std::string> candidates;
     candidates.push_back(path_join(app_dir, ".itk_cache"));
 #ifdef _WIN32
-    char env_buf[4096];
-    DWORD len = GetEnvironmentVariableA("LOCALAPPDATA", env_buf, static_cast<DWORD>(sizeof(env_buf)));
-    if (len > 0 && len < sizeof(env_buf)) {
-        candidates.push_back(path_join(path_join(std::string(env_buf, len), "Fireview"), "cache"));
+    wchar_t env_buf[4096];
+    DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", env_buf, static_cast<DWORD>(sizeof(env_buf) / sizeof(wchar_t)));
+    if (len > 0 && len < sizeof(env_buf) / sizeof(wchar_t)) {
+        candidates.push_back(path_join(path_join(wide_to_utf8_path(std::wstring(env_buf, len)), "Fireview"), "cache"));
     }
-    len = GetTempPathA(static_cast<DWORD>(sizeof(env_buf)), env_buf);
-    if (len > 0 && len < sizeof(env_buf)) {
-        candidates.push_back(path_join(std::string(env_buf, len), "Fireview_cache"));
+    len = GetTempPathW(static_cast<DWORD>(sizeof(env_buf) / sizeof(wchar_t)), env_buf);
+    if (len > 0 && len < sizeof(env_buf) / sizeof(wchar_t)) {
+        candidates.push_back(path_join(wide_to_utf8_path(std::wstring(env_buf, len)), "Fireview_cache"));
     }
 #else
     if (const char* xdg = std::getenv("XDG_CACHE_HOME")) {
@@ -229,7 +254,7 @@ uint32_t fnv1a_path_hash32(const std::string& path) {
 bool stat_file_meta(const std::string& p, uint64_t& out_size, int64_t& out_mtime_sec) {
 #ifdef _WIN32
     WIN32_FILE_ATTRIBUTE_DATA fad{};
-    if (!GetFileAttributesExA(p.c_str(), GetFileExInfoStandard, &fad)) return false;
+    if (!GetFileAttributesExW(utf8_to_wide_path(p).c_str(), GetFileExInfoStandard, &fad)) return false;
     if ((fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) return false;
     out_size = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) |
                static_cast<uint64_t>(fad.nFileSizeLow);
@@ -249,9 +274,9 @@ bool stat_file_meta(const std::string& p, uint64_t& out_size, int64_t& out_mtime
 
 std::string get_cwd_str() {
 #ifdef _WIN32
-    char buf[4096];
-    DWORD n = GetCurrentDirectoryA(static_cast<DWORD>(sizeof(buf)), buf);
-    if (n > 0 && n < sizeof(buf)) return std::string(buf, n);
+    wchar_t buf[4096];
+    DWORD n = GetCurrentDirectoryW(static_cast<DWORD>(sizeof(buf) / sizeof(wchar_t)), buf);
+    if (n > 0 && n < sizeof(buf) / sizeof(wchar_t)) return wide_to_utf8_path(std::wstring(buf, n));
     return ".";
 #else
     char buf[4096];
@@ -262,10 +287,10 @@ std::string get_cwd_str() {
 
 std::string get_exe_dir() {
 #ifdef _WIN32
-    char buf[4096];
-    DWORD n = GetModuleFileNameA(nullptr, buf, static_cast<DWORD>(sizeof(buf)));
-    if (n > 0 && n < sizeof(buf)) {
-        return path_dirname(std::string(buf, n));
+    wchar_t buf[4096];
+    DWORD n = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(sizeof(buf) / sizeof(wchar_t)));
+    if (n > 0 && n < sizeof(buf) / sizeof(wchar_t)) {
+        return path_dirname(wide_to_utf8_path(std::wstring(buf, n)));
     }
     return get_cwd_str();
 #elif defined(__APPLE__)
@@ -316,9 +341,10 @@ std::string detect_app_dir() {
 
 std::string canonical_path_str(const std::string& p) {
 #ifdef _WIN32
-    char buf[4096];
-    DWORD n = GetFullPathNameA(p.c_str(), static_cast<DWORD>(sizeof(buf)), buf, nullptr);
-    if (n > 0 && n < sizeof(buf)) return std::string(buf, n);
+    wchar_t buf[4096];
+    const std::wstring wp = utf8_to_wide_path(p);
+    DWORD n = GetFullPathNameW(wp.c_str(), static_cast<DWORD>(sizeof(buf) / sizeof(wchar_t)), buf, nullptr);
+    if (n > 0 && n < sizeof(buf) / sizeof(wchar_t)) return wide_to_utf8_path(std::wstring(buf, n));
     return p;
 #else
     char buf[4096];
@@ -364,10 +390,12 @@ bool find_executable_in_path(const std::string& name, std::string& resolved) {
         }
         return false;
     }
-    char buf[4096];
-    DWORD n = SearchPathA(nullptr, name.c_str(), ".exe", static_cast<DWORD>(sizeof(buf)), buf, nullptr);
-    if (n > 0 && n < sizeof(buf)) {
-        resolved.assign(buf, n);
+    wchar_t buf[4096] = {};
+    std::wstring wname = utf8_to_wide_path(name);
+    DWORD n = SearchPathW(nullptr, wname.c_str(), L".exe",
+                          static_cast<DWORD>(sizeof(buf) / sizeof(buf[0])), buf, nullptr);
+    if (n > 0 && n < sizeof(buf) / sizeof(buf[0])) {
+        resolved = wide_to_utf8_path(std::wstring(buf, n));
         return true;
     }
     return false;
@@ -395,7 +423,7 @@ bool run_subprocess(const std::string& exe, const std::vector<std::string>& args
     }
     SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
 
-    STARTUPINFOA si{};
+    STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
@@ -404,10 +432,11 @@ bool run_subprocess(const std::string& exe, const std::vector<std::string>& args
     si.hStdInput = nullptr;
 
     PROCESS_INFORMATION pi{};
-    std::vector<char> mutable_cmd(cmdline.begin(), cmdline.end());
-    mutable_cmd.push_back('\0');
+    std::wstring wcmd = utf8_to_wide_path(cmdline);
+    std::vector<wchar_t> mutable_cmd(wcmd.begin(), wcmd.end());
+    mutable_cmd.push_back(L'\0');
 
-    BOOL ok = CreateProcessA(
+    BOOL ok = CreateProcessW(
         nullptr,
         mutable_cmd.data(),
         nullptr,
@@ -611,7 +640,7 @@ bool extract_root_in_process(const std::string& root_path, const std::string& ou
             }
             for (size_t i = 0; i < len; ++i) {
                 const double q = cvec[i];
-                if (!std::isfinite(q)) continue;
+                if (!std::isfinite(q) || std::fabs(q) > 1.0e12) continue;
                 const int64_t key = quantize_charge_root(q);
                 if (quantized_charges.find(key) == quantized_charges.end()) {
                     quantized_charges[key] = q;
@@ -657,9 +686,6 @@ bool extract_root_in_process(const std::string& root_path, const std::string& ou
             pix_id_val.reset(new TTreeReaderValue<Int_t>(reader, "pixID"));
         }
 
-        std::vector<std::pair<double, double>> sorted_pairs;
-        std::vector<double> q_sorted;
-        std::vector<double> t_sorted;
         uint64_t entry_idx = 0;
 
         while (reader.Next()) {
@@ -674,38 +700,17 @@ bool extract_root_in_process(const std::string& root_path, const std::string& ou
             const size_t len = (std::min)(cvec.size(), tvec.size());
             if (len == 0) continue;
 
-            bool is_sorted = true;
-            for (size_t i = 1; i < len; ++i) {
-                if (cvec[i] < cvec[i - 1]) {
-                    is_sorted = false;
-                    break;
-                }
-            }
-
-            const double* q_ptr = cvec.data();
-            const double* t_ptr = tvec.data();
-            if (!is_sorted) {
-                sorted_pairs.resize(len);
-                for (size_t i = 0; i < len; ++i) sorted_pairs[i] = std::make_pair(cvec[i], tvec[i]);
-                std::sort(sorted_pairs.begin(), sorted_pairs.end(),
-                          [](const std::pair<double, double>& a, const std::pair<double, double>& b) {
-                              return a.first < b.first;
-                          });
-                q_sorted.resize(len);
-                t_sorted.resize(len);
-                for (size_t i = 0; i < len; ++i) {
-                    q_sorted[i] = sorted_pairs[i].first;
-                    t_sorted[i] = sorted_pairs[i].second;
-                }
-                q_ptr = q_sorted.data();
-                t_ptr = t_sorted.data();
+            // Reset pixel slice on duplicate pixID (last entry wins, matching built-in reader)
+            for (uint32_t k = 0; k < n_charges; ++k) {
+                tot_raw[static_cast<size_t>(k) * static_cast<size_t>(total_pixels) + pix] = qnan;
             }
 
             for (size_t i = 0; i < len; ++i) {
-                const double q = q_ptr[i];
-                const double t = t_ptr[i];
+                const double q = cvec[i];
+                const double t = tvec[i];
+                if (!std::isfinite(q) || std::fabs(q) > 1.0e12 || !std::isfinite(t)) continue;
                 const int k = find_charge_index_root(unique_charges, q);
-                if (k >= 0 && std::isfinite(t)) {
+                if (k >= 0) {
                     tot_raw[static_cast<size_t>(k) * static_cast<size_t>(total_pixels) + pix] =
                         static_cast<float>(t);
                 }
@@ -725,6 +730,9 @@ bool extract_root_in_process(const std::string& root_path, const std::string& ou
             if (!has_positive) {
                 dead_mask[pix] = 1u;
                 least_charge[pix] = qnan;
+                for (uint32_t k = 0; k < n_charges; ++k) {
+                    tot_zoh[static_cast<size_t>(k) * static_cast<size_t>(total_pixels) + pix] = 0.0f;
+                }
                 continue;
             }
 
@@ -758,7 +766,11 @@ bool extract_root_in_process(const std::string& root_path, const std::string& ou
     hdr.reserved = 0u;
 
     const std::string tmp_path = out_path + ".tmp";
+#ifdef _WIN32
+    std::ofstream ofs(std::filesystem::path(utf8_to_wide_path(tmp_path)), std::ios::binary | std::ios::trunc);
+#else
     std::ofstream ofs(tmp_path.c_str(), std::ios::binary | std::ios::trunc);
+#endif
     if (!ofs) {
         err_msg = "Failed to open temporary cache file for writing: " + tmp_path;
         return false;
@@ -777,22 +789,22 @@ bool extract_root_in_process(const std::string& root_path, const std::string& ou
     ofs.flush();
     if (!ofs.good()) {
         ofs.close();
-        std::remove(tmp_path.c_str());
+        remove_file_utf8(tmp_path);
         err_msg = "I/O write failure while writing cache: " + tmp_path;
         return false;
     }
     ofs.close();
 
 #ifdef _WIN32
-    if (MoveFileExA(tmp_path.c_str(), out_path.c_str(),
+    if (MoveFileExW(utf8_to_wide_path(tmp_path).c_str(), utf8_to_wide_path(out_path).c_str(),
                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
-        std::remove(tmp_path.c_str());
+        remove_file_utf8(tmp_path);
         err_msg = "Failed to finalize cache file rename: " + out_path;
         return false;
     }
 #else
     if (std::rename(tmp_path.c_str(), out_path.c_str()) != 0) {
-        std::remove(tmp_path.c_str());
+        remove_file_utf8(tmp_path);
         err_msg = "Failed to finalize cache file rename: " + out_path;
         return false;
     }
@@ -802,7 +814,8 @@ bool extract_root_in_process(const std::string& root_path, const std::string& ou
 #endif
 
 // Core empirical statistics computation for one (charge_idx, region) slice.
-// Reuses caller-owned `scratch` buffer for zero repeated heap allocations.
+// Uses single-pass Welford variance (immune to extreme first-element outliers)
+// and half-open [0, 16) BC 0.1-BC bins matching CERN ROOT TH1 semantics.
 void compute_slice_stats(
     const float* slice,
     int n_rows,
@@ -859,9 +872,8 @@ void compute_slice_stats(
     int hist_underflow = 0;
     int hist_overflow = 0;
     size_t valid_count = 0;
-    double shift_ref = 0.0;
-    double s1 = 0.0;
-    double s2 = 0.0;
+    double mean = 0.0;
+    double m2 = 0.0;
     float min_v = (std::numeric_limits<float>::infinity)();
     float max_v = -(std::numeric_limits<float>::infinity)();
 
@@ -892,13 +904,10 @@ void compute_slice_stats(
             if ((include_zero && v >= 0.0f) || is_pos) {
                 if (need_median) scratch.push_back(v);
                 const double dv = static_cast<double>(v);
-                if (valid_count == 0u) {
-                    shift_ref = dv;
-                }
-                const double d = dv - shift_ref;
-                s1 += d;
-                s2 += d * d;
                 ++valid_count;
+                const double d1 = dv - mean;
+                mean += d1 / static_cast<double>(valid_count);
+                m2 += d1 * (dv - mean);
 
                 if (v < min_v) min_v = v;
                 if (v > max_v) max_v = v;
@@ -912,14 +921,13 @@ void compute_slice_stats(
 
                     if (dv < HIST_MIN) {
                         ++hist_underflow;
-                    } else if (dv > HIST_MAX) {
+                    } else if (dv >= HIST_MAX) {
                         ++hist_overflow;
                     } else {
-                        int b = static_cast<int>(dv * 10.0);
+                        // Snap float32 representation error (~1e-7) at decimal 0.1-BC edges
+                        int b = static_cast<int>(std::floor((dv - HIST_MIN) / HIST_WIDTH + 1e-5));
                         if (b < 0) b = 0;
                         if (b >= HIST_BINS) b = HIST_BINS - 1;
-                        while (b > 0 && dv < kHistEdgeTable.edges[b]) --b;
-                        while (b < HIST_BINS - 1 && dv >= kHistEdgeTable.edges[b + 1]) ++b;
                         ++hist_ptr[b];
                         ++hist_total;
                     }
@@ -947,11 +955,8 @@ void compute_slice_stats(
         : 0.0;
 
     if (valid_count > 0u) {
-        const double dn = static_cast<double>(valid_count);
-        const double mean_offset = s1 / dn;
-        const double mean = shift_ref + mean_offset;
         const double var = (valid_count > 1u)
-            ? (std::max)(0.0, (s2 - s1 * mean_offset) / static_cast<double>(valid_count - 1u))
+            ? (std::max)(0.0, m2 / static_cast<double>(valid_count - 1u))
             : 0.0;
         out_summary.has_value = true;
         out_summary.mean = mean;
@@ -1041,12 +1046,12 @@ void scan_dir_for_ext(const std::string& dir, const std::string& ext_lower,
 
 #ifdef _WIN32
     std::string pattern = path_join(dir, "*");
-    WIN32_FIND_DATAA fd{};
-    HANDLE hFind = FindFirstFileA(pattern.c_str(), &fd);
+    WIN32_FIND_DATAW fd{};
+    HANDLE hFind = FindFirstFileW(utf8_to_wide_path(pattern).c_str(), &fd);
     if (hFind == INVALID_HANDLE_VALUE) return;
     do {
         if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
-        std::string name(fd.cFileName);
+        std::string name = wide_to_utf8_path(std::wstring(fd.cFileName));
         if (ends_with_ci(name, ext_lower)) {
             std::string full = canonical_path_str(path_join(dir, name));
             std::string key = to_lower_ascii(full);
@@ -1054,7 +1059,7 @@ void scan_dir_for_ext(const std::string& dir, const std::string& ext_lower,
                 out_paths.push_back(full);
             }
         }
-    } while (FindNextFileA(hFind, &fd) != 0);
+    } while (FindNextFileW(hFind, &fd) != 0);
     FindClose(hFind);
 #else
     DIR* d = ::opendir(dir.c_str());
@@ -1133,7 +1138,11 @@ bool ITKDataset::validate_itkbin_file(const std::string& bin_path, DatasetInfo* 
     if (!stat_file_meta(bin_path, fsize, mtime)) return false;
     if (fsize < ITK_HEADER_SIZE) return false;
 
+#ifdef _WIN32
+    std::ifstream ifs(std::filesystem::path(utf8_to_wide_path(bin_path)), std::ios::binary);
+#else
     std::ifstream ifs(bin_path.c_str(), std::ios::binary);
+#endif
     if (!ifs) return false;
     ITKBinHeader hdr{};
     ifs.read(reinterpret_cast<char*>(&hdr), static_cast<std::streamsize>(sizeof(hdr)));
@@ -1153,11 +1162,11 @@ bool ITKDataset::validate_itkbin_file(const std::string& bin_path, DatasetInfo* 
 }
 
 bool ITKDataset::mmap_itkbin(const std::string& bin_path, std::string& err_msg) {
-    close();
-
+    void* new_base = nullptr;
+    size_t new_size = 0;
 #ifdef _WIN32
-    HANDLE hFile = CreateFileA(
-        bin_path.c_str(),
+    HANDLE hFile = CreateFileW(
+        utf8_to_wide_path(bin_path).c_str(),
         GENERIC_READ,
         FILE_SHARE_READ,
         nullptr,
@@ -1177,10 +1186,10 @@ bool ITKDataset::mmap_itkbin(const std::string& bin_path, std::string& err_msg) 
     }
     const uint64_t fsize = static_cast<uint64_t>(li.QuadPart);
 
-    HANDLE hMap = CreateFileMappingA(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    HANDLE hMap = CreateFileMappingW(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
     if (!hMap) {
         CloseHandle(hFile);
-        err_msg = "CreateFileMappingA failed for: " + bin_path;
+        err_msg = "CreateFileMappingW failed for: " + bin_path;
         return false;
     }
 
@@ -1201,10 +1210,26 @@ bool ITKDataset::mmap_itkbin(const std::string& bin_path, std::string& err_msg) 
         return false;
     }
 
+    const double* new_charges = reinterpret_cast<const double*>(
+        static_cast<const uint8_t*>(view) + itk_offset_charges());
+    for (uint32_t k = 0; k < hdr->n_charges; ++k) {
+        if (!std::isfinite(new_charges[k])) {
+            UnmapViewOfFile(view);
+            CloseHandle(hMap);
+            CloseHandle(hFile);
+            err_msg = "Corrupt .itkbin file contains non-finite charge value: " + bin_path;
+            return false;
+        }
+    }
+
+    new_base = view;
+    new_size = static_cast<size_t>(fsize);
+
+    close();
     win_file_handle_ = hFile;
     win_map_handle_ = hMap;
-    mmap_base_ = view;
-    mmap_size_ = static_cast<size_t>(fsize);
+    mmap_base_ = new_base;
+    mmap_size_ = new_size;
 #else
     int fd = ::open(bin_path.c_str(), O_RDONLY);
     if (fd < 0) {
@@ -1235,9 +1260,24 @@ bool ITKDataset::mmap_itkbin(const std::string& bin_path, std::string& err_msg) 
         return false;
     }
 
+    const double* new_charges = reinterpret_cast<const double*>(
+        static_cast<const uint8_t*>(view) + itk_offset_charges());
+    for (uint32_t k = 0; k < hdr->n_charges; ++k) {
+        if (!std::isfinite(new_charges[k])) {
+            ::munmap(view, static_cast<size_t>(fsize));
+            ::close(fd);
+            err_msg = "Corrupt .itkbin file contains non-finite charge value: " + bin_path;
+            return false;
+        }
+    }
+
+    new_base = view;
+    new_size = static_cast<size_t>(fsize);
+
+    close();
     posix_fd_ = fd;
-    mmap_base_ = view;
-    mmap_size_ = static_cast<size_t>(fsize);
+    mmap_base_ = new_base;
+    mmap_size_ = new_size;
 #endif
 
     const uint8_t* base = static_cast<const uint8_t*>(mmap_base_);
@@ -1428,8 +1468,10 @@ bool ITKDataset::load(const std::string& path, bool force_rebuild, std::string& 
         cache_hit = true;
         engine_used = "native_cpp_mmap";
     } else {
-        // Close existing mapping in case it points to the same cache_path being rebuilt
-        close();
+        // Close existing mapping only if it points to the exact cache_path being rebuilt
+        if (loaded_ && info_.cache_path == cache_path) {
+            close();
+        }
         if (!build_cache_for_root(canon_path, cache_path, engine_used, err_msg)) {
             return false;
         }
@@ -1576,6 +1618,123 @@ DetailedChargeStats ITKDataset::compute_region_detailed_slice(
     return out;
 }
 
+void ITKDataset::compute_pairwise_delta_se(
+    const RegionDef& reg_a,
+    const RegionDef& reg_b,
+    int charge_idx,
+    DataMode mode,
+    bool include_zero,
+    const ChargeStatPoint& sa,
+    const ChargeStatPoint& sb,
+    double& out_se,
+    bool& out_se_valid,
+    bool& out_overlapping) const {
+
+    out_se = 0.0;
+    out_se_valid = false;
+    out_overlapping = false;
+
+    if (!loaded_ || !sa.has_value || !sb.has_value) return;
+    if (sa.valid_count <= 0 || sb.valid_count <= 0) return;
+
+    const RegionDef ca = clamp_region(reg_a, info_.n_cols, info_.n_rows);
+    const RegionDef cb = clamp_region(reg_b, info_.n_cols, info_.n_rows);
+
+    const int oc0 = (std::max)(ca.col_min, cb.col_min);
+    const int oc1 = (std::min)(ca.col_max, cb.col_max);
+    const int or0 = (std::max)(ca.row_min, cb.row_min);
+    const int or1 = (std::min)(ca.row_max, cb.row_max);
+
+    const bool has_overlap = (oc0 <= oc1 && or0 <= or1);
+    out_overlapping = has_overlap;
+
+    if (!has_overlap) {
+        if (sa.valid_count > 1 && sb.valid_count > 1) {
+            const double va = (sa.std_dev * sa.std_dev) / static_cast<double>(sa.valid_count);
+            const double vb = (sb.std_dev * sb.std_dev) / static_cast<double>(sb.valid_count);
+            out_se = std::sqrt(va + vb);
+            out_se_valid = true;
+        }
+        return;
+    }
+
+    if (ca.col_min == cb.col_min && ca.col_max == cb.col_max &&
+        ca.row_min == cb.row_min && ca.row_max == cb.row_max) {
+        out_se = 0.0;
+        out_se_valid = (sa.valid_count > 1 && sb.valid_count > 1);
+        return;
+    }
+
+    // Require >= 2 valid pixels in BOTH regions so neither sample variance is 0/0
+    if (sa.valid_count <= 1 || sb.valid_count <= 1) return;
+
+    const float* slice = chip_map_ptr(charge_idx, mode);
+    if (!slice) return;
+    const int n_rows = info_.n_rows;
+
+    struct WelfordAcc {
+        int n = 0;
+        double mean = 0.0;
+        double m2 = 0.0;
+        void push(double x) {
+            ++n;
+            const double d = x - mean;
+            mean += d / static_cast<double>(n);
+            m2 += d * (x - mean);
+        }
+        double var(double fallback) const {
+            return (n > 1) ? (std::max)(0.0, m2 / static_cast<double>(n - 1)) : fallback;
+        }
+    };
+
+    auto accum_rect = [&](int c0, int c1, int r0, int r1, WelfordAcc& acc) {
+        if (c0 > c1 || r0 > r1) return;
+        for (int c = c0; c <= c1; ++c) {
+            const float* col_ptr = slice + static_cast<size_t>(c) * static_cast<size_t>(n_rows);
+            for (int r = r0; r <= r1; ++r) {
+                const float v = col_ptr[r];
+                if (!std::isfinite(v)) continue;
+                if ((include_zero && v >= 0.0f) || v > 0.0f) {
+                    acc.push(static_cast<double>(v));
+                }
+            }
+        }
+    };
+
+    // Partition A \cup B into 3 strictly disjoint pixel subsets: A' = A \ O, B' = B \ O, O = A \cap B
+    WelfordAcc acc_a_only, acc_b_only, acc_overlap;
+    accum_rect(oc0, oc1, or0, or1, acc_overlap);
+
+    auto accum_diff = [&](const RegionDef& r, WelfordAcc& acc) {
+        // Up to 4 disjoint sub-rectangles of r excluding O = [oc0..oc1] x [or0..or1]
+        accum_rect(r.col_min, oc0 - 1, r.row_min, r.row_max, acc);
+        accum_rect(oc1 + 1, r.col_max, r.row_min, r.row_max, acc);
+        const int ic0 = (std::max)(r.col_min, oc0);
+        const int ic1 = (std::min)(r.col_max, oc1);
+        accum_rect(ic0, ic1, r.row_min, or0 - 1, acc);
+        accum_rect(ic0, ic1, or1 + 1, r.row_max, acc);
+    };
+    accum_diff(ca, acc_a_only);
+    accum_diff(cb, acc_b_only);
+
+    const double na = static_cast<double>(sa.valid_count);
+    const double nb = static_cast<double>(sb.valid_count);
+    const double var_a_parent = sa.std_dev * sa.std_dev;
+    const double var_b_parent = sb.std_dev * sb.std_dev;
+    const double var_o = acc_overlap.var(0.5 * (var_a_parent + var_b_parent));
+    const double var_ap = acc_a_only.var(var_a_parent);
+    const double var_bp = acc_b_only.var(var_b_parent);
+
+    const double w_o = (1.0 / nb) - (1.0 / na);
+    const double var_delta =
+        (static_cast<double>(acc_b_only.n) / (nb * nb)) * var_bp +
+        (static_cast<double>(acc_a_only.n) / (na * na)) * var_ap +
+        (static_cast<double>(acc_overlap.n) * w_o * w_o) * var_o;
+
+    out_se = std::sqrt((std::max)(0.0, var_delta));
+    out_se_valid = true;
+}
+
 RegionCompareBundle ITKDataset::compare_regions(
     const std::vector<RegionDef>& regions,
     const std::vector<int>& charge_indices,
@@ -1708,16 +1867,10 @@ RegionCompareBundle ITKDataset::compare_regions(
                         pd.mean_a = sa.mean;
                         pd.mean_b = sb.mean;
                         pd.delta = sb.mean - sa.mean;
-                        if (sa.valid_count > 0 && sb.valid_count > 0) {
-                            const double va = (sa.valid_count > 1)
-                                ? (sa.std_dev * sa.std_dev / static_cast<double>(sa.valid_count))
-                                : 0.0;
-                            const double vb = (sb.valid_count > 1)
-                                ? (sb.std_dev * sb.std_dev / static_cast<double>(sb.valid_count))
-                                : 0.0;
-                            pd.delta_se = std::sqrt(va + vb);
-                            pd.delta_se_valid = (sa.valid_count > 1 || sb.valid_count > 1);
-                        }
+                        compute_pairwise_delta_se(
+                            bundle.regions[i].region, bundle.regions[j].region,
+                            k, mode, include_zero, sa, sb,
+                            pd.delta_se, pd.delta_se_valid, pd.overlapping);
                         if (std::fabs(sa.mean) > 1e-12) {
                             pd.ratio_valid = true;
                             pd.ratio = sb.mean / sa.mean;
@@ -1834,7 +1987,7 @@ std::vector<PixelReport> ITKDataset::inspect_pixels(
             PixelAtCharge& pac = rep.at_charges[qi];
             pac.charge_idx = k;
             pac.charge = info_.charges[static_cast<size_t>(k)];
-            pac.has_tot = std::isfinite(v);
+            pac.has_tot = std::isfinite(v) && (v >= 0.0f);
             pac.tot = pac.has_tot ? static_cast<double>(v) : 0.0;
 
             pac.vs_chip = make_pixel_vs_target("Whole Chip", chip_stats[qi], pac.has_tot, pac.tot);
@@ -1915,7 +2068,7 @@ std::vector<PixelReport> ITKDataset::inspect_pixels_cached(
             PixelAtCharge& pac = rep.at_charges[qi];
             pac.charge_idx = k;
             pac.charge = info_.charges[static_cast<size_t>(k)];
-            pac.has_tot = std::isfinite(v);
+            pac.has_tot = std::isfinite(v) && (v >= 0.0f);
             pac.tot = pac.has_tot ? static_cast<double>(v) : 0.0;
 
             const ChargeStatPoint wc_stat = (k < static_cast<int>(whole_chip.full_curve.size()))
@@ -1940,7 +2093,7 @@ std::vector<PixelReport> ITKDataset::inspect_pixels_cached(
 }
 
 // ============================================================================
-// CSV & CERN ROOT Macro Exports (STRICTLY EMPIRICAL — ZERO FITTING)
+// CSV Export (STRICTLY EMPIRICAL - ZERO FITTING)
 // ============================================================================
 
 std::string ITKDataset::generate_csv(
@@ -1960,7 +2113,8 @@ std::string ITKDataset::generate_csv(
     oss << "[REGION_COMPARISON]\n";
     oss << "region_id,region_name,col_min,col_max,row_min,row_max,n_pixels,n_dead_all_pulses,"
         << "charge_idx,charge_e,mean_tot,std_tot,median_tot,min_tot,max_tot,"
-        << "active_count,zero_count,missing_count,hit_eff_pct\n";
+        << "valid_count,active_count,zero_count,negative_count,missing_count,"
+        << "active_pixel_pct,present_active_pct\n";
 
     for (size_t ri = 0; ri < reg_bundle.regions.size(); ++ri) {
         const RegionResult& rr = reg_bundle.regions[ri];
@@ -1977,13 +2131,15 @@ std::string ITKDataset::generate_csv(
                 << fmt_opt_double(s.has_value, s.median, 6) << ","
                 << fmt_opt_double(s.has_value, s.min_val, 6) << ","
                 << fmt_opt_double(s.has_value, s.max_val, 6) << ","
-                << s.active_count << "," << s.zero_count << "," << s.missing_count << ","
-                << fmt_opt_double(true, s.hit_eff_pct, 4) << "\n";
+                << s.valid_count << "," << s.active_count << "," << s.zero_count << ","
+                << s.negative_count << "," << s.missing_count << ","
+                << fmt_opt_double(true, s.hit_eff_pct, 4) << ","
+                << fmt_opt_double(true, s.present_active_pct, 4) << "\n";
         }
     }
 
     oss << "\n[PAIRWISE_DIFFERENCES]\n";
-    oss << "charge_idx,charge_e,region_a,region_b,mean_a,mean_b,delta_b_minus_a,delta_se,ratio_b_over_a,pct_offset\n";
+    oss << "charge_idx,charge_e,region_a,region_b,mean_a,mean_b,delta_b_minus_a,delta_se,overlapping,ratio_b_over_a,pct_offset\n";
     for (size_t i = 0; i < reg_bundle.pairwise.size(); ++i) {
         const PairwiseDiff& pd = reg_bundle.pairwise[i];
         oss << pd.charge_idx << ","
@@ -1994,13 +2150,14 @@ std::string ITKDataset::generate_csv(
             << fmt_opt_double(pd.valid, pd.mean_b, 6) << ","
             << fmt_opt_double(pd.valid, pd.delta, 6) << ","
             << fmt_opt_double(pd.valid && pd.delta_se_valid, pd.delta_se, 6) << ","
+            << (pd.overlapping ? 1 : 0) << ","
             << fmt_opt_double(pd.ratio_valid, pd.ratio, 6) << ","
             << fmt_opt_double(pd.ratio_valid, pd.pct_offset, 4) << "\n";
     }
 
     oss << "\n[PINNED_PIXELS]\n";
-    oss << "pix_id,col,row,is_dead_all_pulses,least_charge_e,charge_idx,charge_e,pix_tot,"
-        << "chip_mean,chip_std,delta_vs_chip,zscore_vs_chip,region_deltas\n";
+    oss << "pix_id,col,row,is_dead_all_pulses,turn_on_charge_e,charge_idx,charge_e,pix_tot,"
+        << "chip_mean,chip_std,delta_vs_chip,pull_rms_vs_chip,region_deltas\n";
     for (size_t pi = 0; pi < pix_reports.size(); ++pi) {
         const PixelReport& pr = pix_reports[pi];
         for (size_t qi = 0; qi < pr.at_charges.size(); ++qi) {
@@ -2010,7 +2167,7 @@ std::string ITKDataset::generate_csv(
                 const PixelVsTarget& vt = pac.vs_regions[ri];
                 if (ri > 0) rdel << "; ";
                 rdel << vt.target_name << ":delta=" << fmt_opt_double(vt.has_delta, vt.delta, 4)
-                     << ":z=" << fmt_opt_double(vt.has_zscore, vt.zscore, 4);
+                     << ":pull=" << fmt_opt_double(vt.has_zscore, vt.zscore, 4);
             }
             oss << pr.pix_id << "," << pr.col << "," << pr.row << ","
                 << (pr.is_dead_all_pulses ? 1 : 0) << ","
@@ -2024,289 +2181,6 @@ std::string ITKDataset::generate_csv(
                 << csv_escape(rdel.str()) << "\n";
         }
     }
-
-    return oss.str();
-}
-
-std::string ITKDataset::generate_root_macro(
-    const std::vector<int>& charge_indices,
-    const std::vector<RegionDef>& regions,
-    const std::vector<PixelPin>& pixels,
-    DataMode mode,
-    bool include_zero) const {
-
-    std::ostringstream oss;
-    const std::string escaped_file = escape_for_root_macro_arg(
-        info_.source_path.empty() ? info_.filename : info_.source_path);
-    const bool use_zoh = (mode == DataMode::ZOH);
-
-    oss << "// Auto-generated ATLAS ITkPixV2 (RD53C) Empirical Analysis Macro\n";
-    oss << "// Strictly empirical histograms, maps, and curves (zero parametric models).\n";
-    oss << "// Run with: root -l -b -q 'analyze_itk_empirical.C'\n\n";
-    oss << "#include <TCanvas.h>\n";
-    oss << "#include <TFile.h>\n";
-    oss << "#include <TGraph.h>\n";
-    oss << "#include <TGraphErrors.h>\n";
-    oss << "#include <TH1F.h>\n";
-    oss << "#include <TH2F.h>\n";
-    oss << "#include <TLegend.h>\n";
-    oss << "#include <TMultiGraph.h>\n";
-    oss << "#include <TStyle.h>\n";
-    oss << "#include <TTree.h>\n";
-    oss << "#include <TTreeReader.h>\n";
-    oss << "#include <TTreeReaderValue.h>\n\n";
-    oss << "#include <algorithm>\n";
-    oss << "#include <cmath>\n";
-    oss << "#include <iostream>\n";
-    oss << "#include <map>\n";
-    oss << "#include <memory>\n";
-    oss << "#include <string>\n";
-    oss << "#include <vector>\n\n";
-
-    oss << "struct ITKMacroRegion {\n";
-    oss << "    std::string name;\n";
-    oss << "    int c0, c1, r0, r1;\n";
-    oss << "};\n\n";
-
-    oss << "void analyze_itk_empirical(const char* rootPath = \"" << escaped_file << "\") {\n";
-    oss << "    gStyle->SetOptStat(0);\n";
-    oss << "    gStyle->SetPalette(kViridis);\n\n";
-    oss << "    const int N_COLS = " << info_.n_cols << ";\n";
-    oss << "    const int N_ROWS = " << info_.n_rows << ";\n";
-    oss << "    const int TOTAL_PIXELS = N_COLS * N_ROWS;\n";
-    oss << "    const bool USE_ZOH = " << (use_zoh ? "true" : "false") << ";\n";
-    oss << "    const bool INCLUDE_ZERO = " << (include_zero ? "true" : "false") << ";\n\n";
-
-    oss << "    std::vector<int> selChargeIdx = {";
-    for (size_t i = 0; i < charge_indices.size(); ++i) {
-        if (i > 0) oss << ", ";
-        oss << charge_indices[i];
-    }
-    oss << "};\n";
-
-    oss << "    std::vector<ITKMacroRegion> regions = {\n";
-    for (size_t i = 0; i < regions.size(); ++i) {
-        const RegionDef cr = clamp_region(regions[i], info_.n_cols, info_.n_rows);
-        oss << "        {\"" << escape_for_root_macro_arg(cr.name) << "\", "
-            << cr.col_min << ", " << cr.col_max << ", " << cr.row_min << ", " << cr.row_max << "}";
-        if (i + 1 < regions.size()) oss << ",";
-        oss << "\n";
-    }
-    oss << "    };\n\n";
-
-    oss << "    std::vector<std::pair<int,int>> pinnedPixels = {";
-    for (size_t i = 0; i < pixels.size(); ++i) {
-        if (i > 0) oss << ", ";
-        oss << "{" << pixels[i].col << ", " << pixels[i].row << "}";
-    }
-    oss << "};\n\n";
-
-    oss << "    std::unique_ptr<TFile> f(TFile::Open(rootPath, \"READ\"));\n";
-    oss << "    if (!f || f->IsZombie()) {\n";
-    oss << "        std::cerr << \"Cannot open ROOT file: \" << rootPath << std::endl;\n";
-    oss << "        return;\n";
-    oss << "    }\n";
-    oss << "    TTree* tree = dynamic_cast<TTree*>(f->Get(\"CalibrationTree\"));\n";
-    oss << "    if (!tree) {\n";
-    oss << "        std::cerr << \"CalibrationTree not found.\" << std::endl;\n";
-    oss << "        return;\n";
-    oss << "    }\n\n";
-
-    oss << "    // Pass 1: discover sorted unique charge steps\n";
-    oss << "    std::map<long long, double> qMap;\n";
-    oss << "    {\n";
-    oss << "        TTreeReader r1(tree);\n";
-    oss << "        TTreeReaderValue<std::vector<double>> charges(r1, \"charges\");\n";
-    oss << "        while (r1.Next()) {\n";
-    oss << "            for (double q : *charges) {\n";
-    oss << "                if (std::isfinite(q)) qMap[(long long)std::llround(q * 1000.0)] = q;\n";
-    oss << "            }\n";
-    oss << "        }\n";
-    oss << "    }\n";
-    oss << "    std::vector<double> uCharges;\n";
-    oss << "    for (const auto& kv : qMap) {\n";
-    oss << "        if (uCharges.empty() || std::fabs(kv.second - uCharges.back()) > 1e-3)\n";
-    oss << "            uCharges.push_back(kv.second);\n";
-    oss << "    }\n";
-    oss << "    const int nQ = (int)uCharges.size();\n";
-    oss << "    if (nQ <= 0) {\n";
-    oss << "        std::cerr << \"No finite charge steps found in CalibrationTree.\" << std::endl;\n";
-    oss << "        return;\n";
-    oss << "    }\n";
-    oss << "    std::vector<int> validSelQ;\n";
-    oss << "    for (int qi : selChargeIdx) {\n";
-    oss << "        if (qi >= 0 && qi < nQ) validSelQ.push_back(qi);\n";
-    oss << "    }\n";
-    oss << "    if (validSelQ.empty()) validSelQ.push_back(nQ / 4);\n\n";
-
-    oss << "    // Prepare 2D chip maps, 1D region histograms, and Welford empirical accumulators\n";
-    oss << "    std::vector<TH2F*> chipMaps;\n";
-    oss << "    for (int qi : validSelQ) {\n";
-    oss << "        TString hname = Form(\"h2_chip_q%d\", qi);\n";
-    oss << "        TString htitle = Form(\"Chip ToT Map @ %.0f e-;Column;Row;ToT\", uCharges[qi]);\n";
-    oss << "        chipMaps.push_back(new TH2F(hname, htitle, N_COLS, 0, N_COLS, N_ROWS, 0, N_ROWS));\n";
-    oss << "    }\n\n";
-
-    oss << "    const size_t nReg = regions.size();\n";
-    oss << "    std::vector<std::vector<double>> regMean(nReg, std::vector<double>(nQ, 0.0));\n";
-    oss << "    std::vector<std::vector<double>> regM2(nReg, std::vector<double>(nQ, 0.0));\n";
-    oss << "    std::vector<std::vector<int>> regCnt(nReg, std::vector<int>(nQ, 0));\n";
-    oss << "    std::vector<std::vector<TH1F*>> regHists(nReg);\n";
-    oss << "    for (size_t ri = 0; ri < nReg; ++ri) {\n";
-    oss << "        for (int qi : validSelQ) {\n";
-    oss << "            TString hn = Form(\"h1_r%zu_q%d\", ri, qi);\n";
-    oss << "            TString ht = Form(\"%s ToT @ %.0f e-;ToT;Pixels\", regions[ri].name.c_str(), uCharges[qi]);\n";
-    oss << "            regHists[ri].push_back(new TH1F(hn, ht, 160, 0.0, 16.0));\n";
-    oss << "        }\n";
-    oss << "    }\n";
-    oss << "    std::vector<std::vector<double>> pinCurves(pinnedPixels.size(), std::vector<double>(nQ, std::nan(\"\")));\n\n";
-
-    oss << "    // Pass 2: stream CalibrationTree and fill empirical maps/histograms/curves\n";
-    oss << "    const bool hasPixID = (tree->GetBranch(\"pixID\") != nullptr);\n";
-    oss << "    TTreeReader r2(tree);\n";
-    oss << "    TTreeReaderValue<std::vector<double>> charges(r2, \"charges\");\n";
-    oss << "    TTreeReaderValue<std::vector<double>> tots(r2, \"tots\");\n";
-    oss << "    std::unique_ptr<TTreeReaderValue<Int_t>> pixIDVal;\n";
-    oss << "    if (hasPixID) pixIDVal.reset(new TTreeReaderValue<Int_t>(r2, \"pixID\"));\n\n";
-
-    oss << "    auto findQIdx = [&](double q) -> int {\n";
-    oss << "        auto it = std::lower_bound(uCharges.begin(), uCharges.end(), q - 1e-3);\n";
-    oss << "        if (it != uCharges.end() && std::fabs(*it - q) <= 1e-3) return (int)(it - uCharges.begin());\n";
-    oss << "        if (it != uCharges.begin()) { --it; if (std::fabs(*it - q) <= 1e-3) return (int)(it - uCharges.begin()); }\n";
-    oss << "        return -1;\n";
-    oss << "    };\n";
-    oss << "    long long entryIdx = 0;\n";
-    oss << "    std::vector<double> pixCurve(nQ, std::nan(\"\"));\n";
-    oss << "    while (r2.Next()) {\n";
-    oss << "        long long pid = hasPixID ? (long long)(**pixIDVal) : entryIdx;\n";
-    oss << "        ++entryIdx;\n";
-    oss << "        if (pid < 0 || pid >= TOTAL_PIXELS) continue;\n";
-    oss << "        int col = (int)(pid / N_ROWS);\n";
-    oss << "        int row = (int)(pid % N_ROWS);\n";
-    oss << "        const auto& cv = *charges;\n";
-    oss << "        const auto& tv = *tots;\n";
-    oss << "        size_t len = std::min(cv.size(), tv.size());\n";
-    oss << "        std::fill(pixCurve.begin(), pixCurve.end(), std::nan(\"\"));\n";
-    oss << "        for (size_t i = 0; i < len; ++i) {\n";
-    oss << "            int qk = findQIdx(cv[i]);\n";
-    oss << "            if (qk >= 0 && std::isfinite(tv[i])) {\n";
-    oss << "                pixCurve[qk] = tv[i];\n";
-    oss << "            }\n";
-    oss << "        }\n";
-    oss << "        bool hasPos = false;\n";
-    oss << "        for (int k = 0; k < nQ; ++k) {\n";
-    oss << "            if (std::isfinite(pixCurve[k]) && pixCurve[k] > 0.0) { hasPos = true; break; }\n";
-    oss << "        }\n";
-    oss << "        if (USE_ZOH) {\n";
-    oss << "            double last = 0.0;\n";
-    oss << "            for (int k = 0; k < nQ; ++k) {\n";
-    oss << "                if (std::isfinite(pixCurve[k]) && pixCurve[k] >= 0.0) last = pixCurve[k];\n";
-    oss << "                pixCurve[k] = hasPos ? last : 0.0;\n";
-    oss << "            }\n";
-    oss << "        }\n\n";
-
-    oss << "        for (size_t si = 0; si < chipMaps.size(); ++si) {\n";
-    oss << "            int qi = validSelQ[si];\n";
-    oss << "            if (std::isfinite(pixCurve[qi])) chipMaps[si]->SetBinContent(col + 1, row + 1, pixCurve[qi]);\n";
-    oss << "        }\n";
-    oss << "        for (size_t pi = 0; pi < pinnedPixels.size(); ++pi) {\n";
-    oss << "            if (pinnedPixels[pi].first == col && pinnedPixels[pi].second == row) {\n";
-    oss << "                pinCurves[pi] = pixCurve;\n";
-    oss << "            }\n";
-    oss << "        }\n";
-    oss << "        for (size_t ri = 0; ri < nReg; ++ri) {\n";
-    oss << "            const auto& reg = regions[ri];\n";
-    oss << "            if (col < reg.c0 || col > reg.c1 || row < reg.r0 || row > reg.r1) continue;\n";
-    oss << "            for (int k = 0; k < nQ; ++k) {\n";
-    oss << "                double v = pixCurve[k];\n";
-    oss << "                if (std::isfinite(v) && ((INCLUDE_ZERO && v >= 0.0) || v > 0.0)) {\n";
-    oss << "                    regCnt[ri][k] += 1;\n";
-    oss << "                    double delta = v - regMean[ri][k];\n";
-    oss << "                    regMean[ri][k] += delta / regCnt[ri][k];\n";
-    oss << "                    regM2[ri][k] += delta * (v - regMean[ri][k]);\n";
-    oss << "                }\n";
-    oss << "            }\n";
-    oss << "            for (size_t si = 0; si < regHists[ri].size(); ++si) {\n";
-    oss << "                int qi = validSelQ[si];\n";
-    oss << "                double v = pixCurve[qi];\n";
-    oss << "                if (std::isfinite(v) && ((INCLUDE_ZERO && v >= 0.0) || v > 0.0)) regHists[ri][si]->Fill(v);\n";
-    oss << "            }\n";
-    oss << "        }\n";
-    oss << "    }\n\n";
-
-    oss << "    // Build empirical TGraphErrors for region Mean ToT vs Charge via TMultiGraph\n";
-    oss << "    const int colors[6] = {kAzure+1, kOrange+7, kGreen+2, kMagenta+1, kRed+1, kCyan+2};\n";
-    oss << "    if (nReg > 0) {\n";
-    oss << "        TCanvas* cCurves = new TCanvas(\"c_curves\", \"Empirical Mean ToT vs Charge\", 1100, 700);\n";
-    oss << "        TMultiGraph* mg = new TMultiGraph();\n";
-    oss << "        mg->SetTitle(\"Empirical Mean ToT vs Charge;Charge [e-];Mean ToT [BC]\");\n";
-    oss << "        TLegend* leg = new TLegend(0.15, 0.70, 0.55, 0.88);\n";
-    oss << "        leg->SetBorderSize(0); leg->SetFillStyle(0);\n";
-    oss << "        for (size_t ri = 0; ri < nReg; ++ri) {\n";
-    oss << "            auto* g = new TGraphErrors();\n";
-    oss << "            g->SetLineColor(colors[ri % 6]);\n";
-    oss << "            g->SetMarkerColor(colors[ri % 6]);\n";
-    oss << "            g->SetMarkerStyle(20);\n";
-    oss << "            g->SetLineWidth(2);\n";
-    oss << "            int pt = 0;\n";
-    oss << "            for (int k = 0; k < nQ; ++k) {\n";
-    oss << "                if (regCnt[ri][k] > 0) {\n";
-    oss << "                    double sd = (regCnt[ri][k] > 1) ? std::sqrt(std::max(0.0, regM2[ri][k] / (regCnt[ri][k] - 1))) : 0.0;\n";
-    oss << "                    g->SetPoint(pt, uCharges[k], regMean[ri][k]);\n";
-    oss << "                    g->SetPointError(pt, 0.0, sd);\n";
-    oss << "                    ++pt;\n";
-    oss << "                }\n";
-    oss << "            }\n";
-    oss << "            mg->Add(g, \"PL\");\n";
-    oss << "            leg->AddEntry(g, Form(\"%s (mean +/- 1 sigma RMS)\", regions[ri].name.c_str()), \"lp\");\n";
-    oss << "        }\n";
-    oss << "        mg->Draw(\"A\");\n";
-    oss << "        leg->Draw();\n";
-    oss << "        cCurves->SaveAs(\"itk_empirical_curves.png\");\n";
-    oss << "    }\n\n";
-
-    oss << "    if (nReg > 0 && !validSelQ.empty()) {\n";
-    oss << "        TCanvas* cHists = new TCanvas(\"c_hists\", \"Region ToT Distributions\", 1100, 700);\n";
-    oss << "        TLegend* hleg = new TLegend(0.60, 0.70, 0.89, 0.88);\n";
-    oss << "        hleg->SetBorderSize(0); hleg->SetFillStyle(0);\n";
-    oss << "        double hmax = 0.0;\n";
-    oss << "        for (size_t ri = 0; ri < nReg; ++ri) hmax = std::max(hmax, regHists[ri][0]->GetMaximum());\n";
-    oss << "        for (size_t ri = 0; ri < nReg; ++ri) {\n";
-    oss << "            if (ri == 0 && hmax > 0.0) regHists[ri][0]->SetMaximum(hmax * 1.2);\n";
-    oss << "            regHists[ri][0]->SetLineColor(colors[ri % 6]); regHists[ri][0]->SetLineWidth(2);\n";
-    oss << "            regHists[ri][0]->Draw(ri == 0 ? \"HIST\" : \"HIST SAME\");\n";
-    oss << "            hleg->AddEntry(regHists[ri][0], regions[ri].name.c_str(), \"l\");\n";
-    oss << "        }\n";
-    oss << "        hleg->Draw();\n";
-    oss << "        cHists->SaveAs(\"itk_region_hists.png\");\n";
-    oss << "    }\n\n";
-
-    oss << "    if (!pinnedPixels.empty()) {\n";
-    oss << "        TCanvas* cPix = new TCanvas(\"c_pixels\", \"Pinned Pixel Traces\", 1100, 700);\n";
-    oss << "        TMultiGraph* pmg = new TMultiGraph();\n";
-    oss << "        pmg->SetTitle(\"Pinned Pixels ToT vs Charge;Charge [e-];ToT [BC]\");\n";
-    oss << "        TLegend* pleg = new TLegend(0.15, 0.70, 0.45, 0.88);\n";
-    oss << "        pleg->SetBorderSize(0); pleg->SetFillStyle(0);\n";
-    oss << "        for (size_t pi = 0; pi < pinnedPixels.size(); ++pi) {\n";
-    oss << "            auto* gp = new TGraph();\n";
-    oss << "            gp->SetLineColor(colors[pi % 6]); gp->SetMarkerColor(colors[pi % 6]);\n";
-    oss << "            gp->SetMarkerStyle(20); gp->SetLineWidth(2);\n";
-    oss << "            int pt = 0;\n";
-    oss << "            for (int k = 0; k < nQ; ++k) if (std::isfinite(pinCurves[pi][k])) gp->SetPoint(pt++, uCharges[k], pinCurves[pi][k]);\n";
-    oss << "            pmg->Add(gp, \"PL\");\n";
-    oss << "            pleg->AddEntry(gp, Form(\"Pixel (%d,%d)\", pinnedPixels[pi].first, pinnedPixels[pi].second), \"lp\");\n";
-    oss << "        }\n";
-    oss << "        pmg->Draw(\"A\"); pleg->Draw();\n";
-    oss << "        cPix->SaveAs(\"itk_pinned_pixels.png\");\n";
-    oss << "    }\n\n";
-
-    oss << "    for (size_t si = 0; si < chipMaps.size(); ++si) {\n";
-    oss << "        TCanvas* cMap = new TCanvas(Form(\"c_map_%zu\", si), \"Chip ToT Map\", 1000, 900);\n";
-    oss << "        chipMaps[si]->Draw(\"COLZ\");\n";
-    oss << "        cMap->SaveAs(chipMaps.size() == 1 ? \"itk_chip_map.png\" : Form(\"itk_chip_map_q%d.png\", validSelQ[si]));\n";
-    oss << "    }\n";
-    oss << "    std::cout << \"Empirical ATLAS ITkPixV2 analysis complete.\" << std::endl;\n";
-    oss << "}\n";
 
     return oss.str();
 }

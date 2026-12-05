@@ -53,9 +53,12 @@ bool                     g_swapChainOccluded = false;
 UINT                     g_resizeWidth = 0;
 UINT                     g_resizeHeight = 0;
 
-// App pointer for WM_DROPFILES
+// App state for Win32 WndProc handlers
 itk::MasterboardApp*     g_app = nullptr;
 HWND                     g_hwnd = nullptr;
+std::vector<std::string> g_pending_drops;
+bool                     g_dpi_changed = false;
+float                    g_pending_dpi_scale = 1.0f;
 
 // Reusable GPU 2D RGBA8 texture for the 400x384 ITkPixV2 chip map
 class DX11Texture {
@@ -201,60 +204,63 @@ void CleanupDeviceD3D() {
     if (g_pd3dDevice) { g_pd3dDevice->Release(); g_pd3dDevice = nullptr; }
 }
 
-// Native Windows Open File Dialog for .root / .itkbin files
+// Native Windows Open File Dialog for .root / .itkbin files (Unicode UTF-8)
 std::string open_file_dialog_root() {
-    char file_buf[4096] = {};
-    OPENFILENAMEA ofn = {};
+    wchar_t file_buf[4096] = {};
+    OPENFILENAMEW ofn = {};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = g_hwnd;
-    ofn.lpstrFilter = "CERN ROOT / ITK Cache (*.root;*.itkbin)\0*.root;*.itkbin\0CERN ROOT Files (*.root)\0*.root\0ITK Binary Cache (*.itkbin)\0*.itkbin\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFilter = L"CERN ROOT / ITK Cache (*.root;*.itkbin)\0*.root;*.itkbin\0CERN ROOT Files (*.root)\0*.root\0ITK Binary Cache (*.itkbin)\0*.itkbin\0All Files (*.*)\0*.*\0";
     ofn.lpstrFile = file_buf;
-    ofn.nMaxFile = sizeof(file_buf);
-    ofn.lpstrTitle = "Open ATLAS ITkPixV2 Calibration File (.root / .itkbin)";
+    ofn.nMaxFile = static_cast<DWORD>(sizeof(file_buf) / sizeof(file_buf[0]));
+    ofn.lpstrTitle = L"Open ATLAS ITkPixV2 Calibration File (.root / .itkbin)";
     ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
-    if (GetOpenFileNameA(&ofn)) {
-        return std::string(file_buf);
+    if (GetOpenFileNameW(&ofn)) {
+        return itk::wide_to_utf8_path(file_buf);
     }
     return {};
 }
 
-// Native Windows Save File Dialog for .csv and .C CERN ROOT macros
+// Native Windows Save File Dialog for .csv export files (Unicode UTF-8)
 std::string save_file_dialog(const std::string& default_name,
                              const std::string& filter_label,
                              const std::string& ext) {
-    char file_buf[4096] = {};
+    wchar_t file_buf[4096] = {};
     if (!default_name.empty()) {
-        std::snprintf(file_buf, sizeof(file_buf), "%s", default_name.c_str());
+        std::wstring wdef = itk::utf8_to_wide_path(default_name);
+        std::wcsncpy(file_buf, wdef.c_str(), (sizeof(file_buf) / sizeof(file_buf[0])) - 1);
     }
 
-    std::string pattern = "*." + ext;
-    std::vector<char> filter;
-    filter.insert(filter.end(), filter_label.begin(), filter_label.end());
-    filter.push_back('\0');
-    filter.insert(filter.end(), pattern.begin(), pattern.end());
-    filter.push_back('\0');
-    const char all_label[] = "All Files (*.*)";
-    const char all_pat[] = "*.*";
-    filter.insert(filter.end(), all_label, all_label + sizeof(all_label));
-    filter.insert(filter.end(), all_pat, all_pat + sizeof(all_pat));
-    filter.push_back('\0');
+    std::wstring wlabel = itk::utf8_to_wide_path(filter_label);
+    std::wstring wext = itk::utf8_to_wide_path(ext);
+    std::wstring wpattern = L"*." + wext;
+    std::vector<wchar_t> filter;
+    filter.insert(filter.end(), wlabel.begin(), wlabel.end());
+    filter.push_back(L'\0');
+    filter.insert(filter.end(), wpattern.begin(), wpattern.end());
+    filter.push_back(L'\0');
+    const wchar_t all_label[] = L"All Files (*.*)";
+    const wchar_t all_pat[] = L"*.*";
+    filter.insert(filter.end(), all_label, all_label + sizeof(all_label) / sizeof(wchar_t));
+    filter.insert(filter.end(), all_pat, all_pat + sizeof(all_pat) / sizeof(wchar_t));
+    filter.push_back(L'\0');
 
-    OPENFILENAMEA ofn = {};
+    OPENFILENAMEW ofn = {};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = g_hwnd;
     ofn.lpstrFilter = filter.data();
     ofn.lpstrFile = file_buf;
-    ofn.nMaxFile = sizeof(file_buf);
-    ofn.lpstrDefExt = ext.c_str();
-    ofn.lpstrTitle = "Save Export File";
+    ofn.nMaxFile = static_cast<DWORD>(sizeof(file_buf) / sizeof(file_buf[0]));
+    ofn.lpstrDefExt = wext.c_str();
+    ofn.lpstrTitle = L"Save Export File";
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR | OFN_EXPLORER;
-    if (GetSaveFileNameA(&ofn)) {
-        return std::string(file_buf);
+    if (GetSaveFileNameW(&ofn)) {
+        return itk::wide_to_utf8_path(file_buf);
     }
     return {};
 }
 
-// Native Windows Folder Picker (modern COM IFileOpenDialog with SHBrowseForFolderA fallback)
+// Native Windows Folder Picker (modern COM IFileOpenDialog with SHBrowseForFolderW fallback)
 std::string pick_folder_dialog(const std::string& initial_dir) {
     std::string result;
     bool use_fallback = true;
@@ -272,11 +278,11 @@ std::string pick_folder_dialog(const std::string& initial_dir) {
             } else {
                 pfd->SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR);
             }
-            pfd->SetTitle(L"Select Output Folder for CERN Publication Diagrams");
+            pfd->SetTitle(L"Select Output Folder for Exported Diagrams");
 
             if (!initial_dir.empty()) {
                 std::error_code ec;
-                std::filesystem::path init_path(initial_dir);
+                std::filesystem::path init_path(itk::utf8_to_wide_path(initial_dir));
                 if (!std::filesystem::exists(init_path, ec) && init_path.has_parent_path()) {
                     init_path = init_path.parent_path();
                 }
@@ -297,7 +303,7 @@ std::string pick_folder_dialog(const std::string& initial_dir) {
                 if (SUCCEEDED(pfd->GetResult(&psi)) && psi) {
                     PWSTR psz_path = nullptr;
                     if (SUCCEEDED(psi->GetDisplayName(SIGDN_FILESYSPATH, &psz_path)) && psz_path) {
-                        result = std::filesystem::path(psz_path).string();
+                        result = itk::wide_to_utf8_path(psz_path);
                         CoTaskMemFree(psz_path);
                     }
                     psi->Release();
@@ -311,15 +317,15 @@ std::string pick_folder_dialog(const std::string& initial_dir) {
     }
 
     if (use_fallback) {
-        BROWSEINFOA bi = {};
+        BROWSEINFOW bi = {};
         bi.hwndOwner = g_hwnd;
-        bi.lpszTitle = "Select Output Folder for CERN Publication Diagrams";
+        bi.lpszTitle = L"Select Output Folder for Exported Diagrams";
         bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
-        PIDLIST_ABSOLUTE pidl = SHBrowseForFolderA(&bi);
+        PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
         if (pidl) {
-            char path_buf[MAX_PATH] = {};
-            if (SHGetPathFromIDListA(pidl, path_buf)) {
-                result = path_buf;
+            wchar_t path_buf[MAX_PATH] = {};
+            if (SHGetPathFromIDListW(pidl, path_buf)) {
+                result = itk::wide_to_utf8_path(path_buf);
             }
             CoTaskMemFree(pidl);
         }
@@ -334,7 +340,8 @@ std::string pick_folder_dialog(const std::string& initial_dir) {
 // Open a folder directly in Windows File Explorer
 void open_folder_in_explorer(const std::string& folder_path) {
     if (folder_path.empty()) return;
-    ShellExecuteA(nullptr, "open", folder_path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    std::wstring wfolder = itk::utf8_to_wide_path(folder_path);
+    ShellExecuteW(nullptr, L"open", wfolder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
 LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -350,6 +357,28 @@ LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         g_resizeWidth = static_cast<UINT>(LOWORD(lParam));
         g_resizeHeight = static_cast<UINT>(HIWORD(lParam));
         return 0;
+    case WM_GETMINMAXINFO: {
+        auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
+        mmi->ptMinTrackSize.x = 800;
+        mmi->ptMinTrackSize.y = 540;
+        return 0;
+    }
+    case WM_DPICHANGED: {
+        UINT new_dpi = HIWORD(wParam);
+        if (new_dpi > 0) {
+            g_pending_dpi_scale = std::clamp(static_cast<float>(new_dpi) / 96.0f, 0.75f, 3.0f);
+            g_dpi_changed = true;
+        }
+        const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
+        if (suggested) {
+            SetWindowPos(hWnd, nullptr,
+                         suggested->left, suggested->top,
+                         suggested->right - suggested->left,
+                         suggested->bottom - suggested->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        return 0;
+    }
     case WM_SYSCOMMAND:
         if ((wParam & 0xfff0) == SC_KEYMENU) {
             return 0; // Disable ALT application menu
@@ -357,11 +386,11 @@ LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         break;
     case WM_DROPFILES: {
         HDROP hDrop = reinterpret_cast<HDROP>(wParam);
-        UINT count = DragQueryFileA(hDrop, 0xFFFFFFFF, nullptr, 0);
-        if (count > 0 && g_app) {
-            char path_buf[4096] = {};
-            if (DragQueryFileA(hDrop, 0, path_buf, sizeof(path_buf)) > 0) {
-                g_app->on_file_dropped(std::string(path_buf));
+        UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+        if (count > 0) {
+            wchar_t path_buf[4096] = {};
+            if (DragQueryFileW(hDrop, 0, path_buf, static_cast<UINT>(sizeof(path_buf) / sizeof(path_buf[0]))) > 0) {
+                g_pending_drops.push_back(itk::wide_to_utf8_path(path_buf));
             }
         }
         DragFinish(hDrop);
@@ -371,24 +400,40 @@ LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         PostQuitMessage(0);
         return 0;
     }
-    return DefWindowProcA(hWnd, msg, wParam, lParam);
+    return DefWindowProcW(hWnd, msg, wParam, lParam);
 }
 
 std::string get_executable_dir() {
-    char buf[4096] = {};
-    DWORD len = GetModuleFileNameA(nullptr, buf, sizeof(buf));
-    if (len == 0 || len >= sizeof(buf)) {
+    wchar_t buf[4096] = {};
+    DWORD len = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(sizeof(buf) / sizeof(buf[0])));
+    if (len == 0 || len >= sizeof(buf) / sizeof(buf[0])) {
         return ".";
     }
     std::filesystem::path p(buf);
-    return p.parent_path().string();
+    return itk::wide_to_utf8_path(p.parent_path().wstring());
 }
 
 std::string parse_cli_file_arg(int argc, char** argv) {
-    for (int i = 1; i < argc; ++i) {
-        std::string arg = argv[i] ? argv[i] : "";
-        if ((arg == "--file" || arg == "-f") && i + 1 < argc) {
-            return std::string(argv[i + 1]);
+    std::vector<std::string> args_utf8;
+    int wargc = 0;
+    LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    if (wargv && wargc > 0) {
+        args_utf8.reserve(static_cast<size_t>(wargc));
+        for (int i = 0; i < wargc; ++i) {
+            args_utf8.push_back(wargv[i] ? itk::wide_to_utf8_path(wargv[i]) : std::string());
+        }
+        LocalFree(wargv);
+    } else {
+        args_utf8.reserve(static_cast<size_t>(argc));
+        for (int i = 0; i < argc; ++i) {
+            args_utf8.push_back(argv[i] ? std::string(argv[i]) : std::string());
+        }
+    }
+
+    for (size_t i = 1; i < args_utf8.size(); ++i) {
+        const std::string& arg = args_utf8[i];
+        if ((arg == "--file" || arg == "-f") && i + 1 < args_utf8.size()) {
+            return args_utf8[i + 1];
         }
         if (arg.size() > 7 && arg.rfind("--file=", 0) == 0) {
             return arg.substr(7);
@@ -406,67 +451,13 @@ std::string parse_cli_file_arg(int argc, char** argv) {
     return {};
 }
 
-} // namespace
-
-int main(int argc, char** argv) {
-    ImGui_ImplWin32_EnableDpiAwareness();
-
-    WNDCLASSEXA wc = {};
-    wc.cbSize = sizeof(WNDCLASSEXA);
-    wc.style = CS_CLASSDC;
-    wc.lpfnWndProc = WndProc;
-    wc.hInstance = GetModuleHandleA(nullptr);
-    wc.hIcon = static_cast<HICON>(LoadImageA(wc.hInstance, MAKEINTRESOURCEA(101), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED));
-    wc.hIconSm = static_cast<HICON>(LoadImageA(wc.hInstance, MAKEINTRESOURCEA(101), IMAGE_ICON,
-                                               GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
-    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    wc.lpszClassName = "Fireview_ATLAS_ITkPixV2_DX11";
-    RegisterClassExA(&wc);
-
-    // Clamp initial window size cleanly to primary monitor work area
-    RECT work_area = {0, 0, 1920, 1080};
-    SystemParametersInfoA(SPI_GETWORKAREA, 0, &work_area, 0);
-    int avail_w = work_area.right - work_area.left;
-    int avail_h = work_area.bottom - work_area.top;
-    int win_w = (std::min)(1560, (std::max)(1100, avail_w - 40));
-    int win_h = (std::min)(940, (std::max)(720, avail_h - 40));
-    int pos_x = work_area.left + (avail_w - win_w) / 2;
-    int pos_y = work_area.top + (avail_h - win_h) / 2;
-
-    HWND hwnd = CreateWindowExA(
-        WS_EX_ACCEPTFILES,
-        wc.lpszClassName,
-        "Fireview - ATLAS ITkPixV2 Calibration Masterboard",
-        WS_OVERLAPPEDWINDOW,
-        pos_x, pos_y, win_w, win_h,
-        nullptr, nullptr, wc.hInstance, nullptr);
-    g_hwnd = hwnd;
-
-    if (!CreateDeviceD3D(hwnd)) {
-        CleanupDeviceD3D();
-        DestroyWindow(hwnd);
-        UnregisterClassA(wc.lpszClassName, wc.hInstance);
-        return 1;
-    }
-
-    DragAcceptFiles(hwnd, TRUE);
-    ShowWindow(hwnd, SW_SHOWNORMAL);
-    UpdateWindow(hwnd);
-
-    // Initialize Dear ImGui & ImPlot
-    IMGUI_CHECKVERSION();
-    ImGui::CreateContext();
-    ImPlot::CreateContext();
-
+ImFont* rebuild_fonts(float dpi_scale) {
     ImGuiIO& io = ImGui::GetIO();
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-    io.IniFilename = nullptr; // Keep workspace clean without imgui.ini clutter
+    io.Fonts->Clear();
 
-    // Dual typography: Segoe UI for controls + Consolas for tabular readouts and tables
-    float dpi_scale = ImGui_ImplWin32_GetDpiScaleForHwnd(hwnd);
-    if (dpi_scale < 0.75f || dpi_scale > 3.0f) dpi_scale = 1.0f;
-    float ui_font_px = std::round(15.0f * dpi_scale);
-    float mono_font_px = std::round(14.0f * dpi_scale);
+    const float clamped = std::clamp(dpi_scale, 0.75f, 3.0f);
+    const float ui_font_px = std::round(15.0f * clamped);
+    const float mono_font_px = std::round(14.0f * clamped);
 
     ImFontConfig font_cfg;
     font_cfg.OversampleH = 2;
@@ -490,16 +481,93 @@ int main(int argc, char** argv) {
     } else {
         mono_font = io.Fonts->AddFontDefault();
     }
+    return mono_font;
+}
+
+bool recreate_dx11_device(HWND hwnd, itk::MasterboardApp& app) {
+    g_gpuEngine.shutdown();
+    ImGui_ImplDX11_Shutdown();
+    CleanupDeviceD3D();
+    if (!CreateDeviceD3D(hwnd)) {
+        return false;
+    }
+    ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
+    g_gpuEngine.init(g_pd3dDevice, g_pd3dDeviceContext);
+    app.on_graphics_reset();
+    return true;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    ImGui_ImplWin32_EnableDpiAwareness();
+
+    WNDCLASSEXW wc = {};
+    wc.cbSize = sizeof(WNDCLASSEXW);
+    wc.style = CS_CLASSDC;
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hIcon = static_cast<HICON>(LoadImageW(wc.hInstance, MAKEINTRESOURCEW(101), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED));
+    wc.hIconSm = static_cast<HICON>(LoadImageW(wc.hInstance, MAKEINTRESOURCEW(101), IMAGE_ICON,
+                                               GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.lpszClassName = L"Fireview_ATLAS_ITkPixV2_DX11";
+    RegisterClassExW(&wc);
+
+    // Clamp initial window size cleanly to primary monitor work area
+    RECT work_area = {0, 0, 1920, 1080};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work_area, 0);
+    int avail_w = work_area.right - work_area.left;
+    int avail_h = work_area.bottom - work_area.top;
+    int win_w = (std::min)(1560, (std::max)(1100, avail_w - 40));
+    int win_h = (std::min)(940, (std::max)(720, avail_h - 40));
+    int pos_x = work_area.left + (avail_w - win_w) / 2;
+    int pos_y = work_area.top + (avail_h - win_h) / 2;
+
+    HWND hwnd = CreateWindowExW(
+        WS_EX_ACCEPTFILES,
+        wc.lpszClassName,
+        L"Fireview - ATLAS ITkPixV2 Calibration Viewer",
+        WS_OVERLAPPEDWINDOW,
+        pos_x, pos_y, win_w, win_h,
+        nullptr, nullptr, wc.hInstance, nullptr);
+    g_hwnd = hwnd;
+
+    if (!CreateDeviceD3D(hwnd)) {
+        CleanupDeviceD3D();
+        DestroyWindow(hwnd);
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+        return 1;
+    }
+
+    DragAcceptFiles(hwnd, TRUE);
+    ShowWindow(hwnd, SW_SHOWNORMAL);
+    UpdateWindow(hwnd);
+
+    // Initialize Dear ImGui & ImPlot
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImPlot::CreateContext();
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    io.IniFilename = nullptr; // Keep workspace clean without imgui.ini clutter
+
+    // Dual typography: Segoe UI for controls + Consolas for tabular readouts and tables
+    float dpi_scale = ImGui_ImplWin32_GetDpiScaleForHwnd(hwnd);
+    if (dpi_scale < 0.75f || dpi_scale > 3.0f) dpi_scale = 1.0f;
+    ImFont* mono_font = rebuild_fonts(dpi_scale);
 
     ImGui_ImplWin32_Init(hwnd);
     ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
 
     const bool gpu_ready = g_gpuEngine.init(g_pd3dDevice, g_pd3dDeviceContext);
 
-    // Setup Masterboard application and platform hooks
+    // Setup Viewer application and platform hooks
     itk::MasterboardApp app;
     g_app = &app;
     app.set_mono_font(mono_font);
+    app.set_dpi_scale(dpi_scale);
 
     itk::PlatformHooks hooks;
     hooks.open_root_dialog = []() -> std::string {
@@ -555,7 +623,7 @@ int main(int argc, char** argv) {
     }
     hooks.set_window_title = [](const std::string& title) {
         if (g_hwnd) {
-            SetWindowTextA(g_hwnd, title.c_str());
+            SetWindowTextW(g_hwnd, itk::utf8_to_wide_path(title).c_str());
         }
     };
     hooks.request_quit = []() {
@@ -571,14 +639,27 @@ int main(int argc, char** argv) {
     bool done = false;
     while (!done) {
         MSG msg;
-        while (PeekMessageA(&msg, nullptr, 0U, 0U, PM_REMOVE)) {
+        while (PeekMessageW(&msg, nullptr, 0U, 0U, PM_REMOVE)) {
             TranslateMessage(&msg);
-            DispatchMessageA(&msg);
+            DispatchMessageW(&msg);
             if (msg.message == WM_QUIT) {
                 done = true;
             }
         }
         if (done) break;
+
+        if (!g_pending_drops.empty()) {
+            std::vector<std::string> drops;
+            drops.swap(g_pending_drops);
+            for (const auto& d : drops) {
+                app.on_file_dropped(d);
+            }
+        }
+
+        if (IsIconic(hwnd)) {
+            Sleep(25);
+            continue;
+        }
 
         if (g_swapChainOccluded && g_pSwapChain->Present(0, DXGI_PRESENT_TEST) == DXGI_STATUS_OCCLUDED) {
             Sleep(10);
@@ -586,11 +667,25 @@ int main(int argc, char** argv) {
         }
         g_swapChainOccluded = false;
 
+        if (g_dpi_changed) {
+            g_dpi_changed = false;
+            ImGui_ImplDX11_InvalidateDeviceObjects();
+            ImFont* new_mono = rebuild_fonts(g_pending_dpi_scale);
+            ImGui_ImplDX11_CreateDeviceObjects();
+            app.set_mono_font(new_mono);
+            app.set_dpi_scale(g_pending_dpi_scale);
+        }
+
         if (g_resizeWidth != 0 && g_resizeHeight != 0) {
             CleanupRenderTarget();
             HRESULT rhr = g_pSwapChain->ResizeBuffers(0, g_resizeWidth, g_resizeHeight, DXGI_FORMAT_UNKNOWN, 0);
             g_resizeWidth = g_resizeHeight = 0;
-            if (SUCCEEDED(rhr)) {
+            if (rhr == DXGI_ERROR_DEVICE_REMOVED || rhr == DXGI_ERROR_DEVICE_RESET) {
+                if (!recreate_dx11_device(hwnd, app)) {
+                    done = true;
+                    break;
+                }
+            } else if (SUCCEEDED(rhr)) {
                 CreateRenderTarget();
             }
         }
@@ -619,7 +714,14 @@ int main(int argc, char** argv) {
         }
 
         HRESULT hr = g_pSwapChain->Present(1, 0); // VSync
-        g_swapChainOccluded = (hr == DXGI_STATUS_OCCLUDED);
+        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+            if (!recreate_dx11_device(hwnd, app)) {
+                done = true;
+            }
+            g_swapChainOccluded = false;
+        } else {
+            g_swapChainOccluded = (hr == DXGI_STATUS_OCCLUDED);
+        }
     }
 
     // Reverse-order clean shutdown
@@ -632,7 +734,7 @@ int main(int argc, char** argv) {
 
     CleanupDeviceD3D();
     DestroyWindow(hwnd);
-    UnregisterClassA(wc.lpszClassName, wc.hInstance);
+    UnregisterClassW(wc.lpszClassName, wc.hInstance);
 
     return 0;
 }

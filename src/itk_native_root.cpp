@@ -9,6 +9,7 @@
 #endif
 
 #include "itk_native_root.hpp"
+#include "itk_core.hpp"
 #include "itk_bin_format.h"
 #include "itk_thread_pool.hpp"
 #include "miniz.h"
@@ -20,6 +21,7 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <map>
@@ -279,7 +281,10 @@ bool decode_vector_branch_baskets(const uint8_t* file_data,
             if (has_offset_table) {
                 cur = entry_starts[e];
             }
-            if (cur + 6 > data_end) {
+            const size_t entry_end = (has_offset_table && e + 1 < b.nevbuf)
+                ? static_cast<size_t>(entry_starts[e + 1])
+                : data_end;
+            if (cur + 6 > data_end || entry_end > data_end || entry_end < cur) {
                 per_errs[bi] = "Unexpected end of TBasket while decoding std::vector entry.";
                 return;
             }
@@ -291,7 +296,7 @@ bool decode_vector_branch_baskets(const uint8_t* file_data,
                 has_bc = true;
                 payload_bytes = bc_word & ~kByteCountMask;
                 cur += 4;
-                if (cur + 6 > data_end) {
+                if (cur + 6 > entry_end) {
                     per_errs[bi] = "Truncated std::vector header after byte count.";
                     return;
                 }
@@ -310,22 +315,29 @@ bool decode_vector_branch_baskets(const uint8_t* file_data,
                     if (static_cast<uint64_t>(payload_bytes) == 6ULL + c64 * 4ULL) {
                         is_float32 = true;
                     } else if (static_cast<uint64_t>(payload_bytes) != 6ULL + c64 * 8ULL) {
-                        if (cur + static_cast<size_t>(count) * 8 > data_end &&
-                            cur + static_cast<size_t>(count) * 4 <= data_end) {
+                        if (has_offset_table && (entry_end - cur) == static_cast<size_t>(c64 * 4ULL)) {
+                            is_float32 = true;
+                        } else if (!has_offset_table &&
+                                   cur + static_cast<size_t>(count) * 8 > data_end &&
+                                   cur + static_cast<size_t>(count) * 4 <= data_end) {
                             is_float32 = true;
                         }
                     }
                 } else {
-                    if (cur + static_cast<size_t>(count) * 8 > data_end &&
-                        cur + static_cast<size_t>(count) * 4 <= data_end) {
+                    if (has_offset_table) {
+                        if (static_cast<uint64_t>(entry_end - cur) == c64 * 4ULL) {
+                            is_float32 = true;
+                        }
+                    } else if (cur + static_cast<size_t>(count) * 8 > data_end &&
+                               cur + static_cast<size_t>(count) * 4 <= data_end) {
                         is_float32 = true;
                     }
                 }
             }
 
             const size_t elem_size = is_float32 ? 4u : 8u;
-            if (cur + static_cast<size_t>(count) * elem_size > data_end) {
-                per_errs[bi] = "std::vector element count exceeds TBasket data bounds.";
+            if (static_cast<uint64_t>(count) * elem_size > static_cast<uint64_t>(entry_end - cur)) {
+                per_errs[bi] = "std::vector element count exceeds TBasket entry bounds.";
                 return;
             }
 
@@ -416,13 +428,26 @@ bool decode_int32_branch_baskets(const uint8_t* file_data,
         if (!decompress_root_payload(payload, payload_len, b.objlen, raw, per_errs[bi])) {
             return;
         }
-        if (static_cast<size_t>(b.nevbuf) * 4 > raw.size()) {
-            per_errs[bi] = "pixID TBasket buffer smaller than fNevBuf * 4.";
-            return;
-        }
+        const size_t data_end = (b.last >= b.keylen)
+            ? (std::min)(raw.size(), static_cast<size_t>(b.last - b.keylen))
+            : raw.size();
+        const uint64_t n64 = static_cast<uint64_t>(b.nevbuf);
         int32_t* dst = out_ids.data() + basket_starts[bi];
-        for (uint32_t i = 0; i < b.nevbuf; ++i) {
-            dst[i] = read_be_i32(raw.data() + static_cast<size_t>(i) * 4);
+        if (b.nevbuf > 0 && static_cast<uint64_t>(data_end) == n64 * 8ULL) {
+            for (uint32_t i = 0; i < b.nevbuf; ++i) {
+                const int64_t v = read_be_i64(raw.data() + static_cast<size_t>(i) * 8u);
+                dst[i] = (v >= (std::numeric_limits<int32_t>::min)() &&
+                          v <= (std::numeric_limits<int32_t>::max)())
+                    ? static_cast<int32_t>(v) : -1;
+            }
+        } else if (static_cast<uint64_t>(data_end) == n64 * 4ULL ||
+                   (b.last < b.keylen && static_cast<uint64_t>(raw.size()) >= n64 * 4ULL)) {
+            for (uint32_t i = 0; i < b.nevbuf; ++i) {
+                dst[i] = read_be_i32(raw.data() + static_cast<size_t>(i) * 4u);
+            }
+        } else {
+            per_errs[bi] = "Unexpected pixID TBasket payload size (expected Int_t or Long64_t array).";
+            return;
         }
         per_ok[bi] = 1u;
     }, 1u);
@@ -456,10 +481,19 @@ int lookup_charge_idx(const std::vector<double>& unique_charges, double q) {
 
 bool atomic_rename_file(const std::string& tmp_path, const std::string& dst_path) {
 #ifdef _WIN32
-    return MoveFileExA(tmp_path.c_str(), dst_path.c_str(),
+    return MoveFileExW(utf8_to_wide_path(tmp_path).c_str(),
+                       utf8_to_wide_path(dst_path).c_str(),
                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
 #else
     return std::rename(tmp_path.c_str(), dst_path.c_str()) == 0;
+#endif
+}
+
+void remove_tmp_file(const std::string& p) {
+#ifdef _WIN32
+    DeleteFileW(utf8_to_wide_path(p).c_str());
+#else
+    std::remove(p.c_str());
 #endif
 }
 
@@ -471,7 +505,11 @@ bool extract_root_builtin(const std::string& root_path,
     err_msg.clear();
     try {
 
+#ifdef _WIN32
+    std::ifstream ifs(std::filesystem::path(utf8_to_wide_path(root_path)), std::ios::binary | std::ios::ate);
+#else
     std::ifstream ifs(root_path, std::ios::binary | std::ios::ate);
+#endif
     if (!ifs) {
         err_msg = "Cannot open ROOT file for reading: " + root_path;
         return false;
@@ -891,7 +929,11 @@ bool extract_root_builtin(const std::string& root_path,
 
     const std::string tmp_path = out_bin_path + ".tmp";
     {
+#ifdef _WIN32
+        std::ofstream ofs(std::filesystem::path(utf8_to_wide_path(tmp_path)), std::ios::binary | std::ios::trunc);
+#else
         std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+#endif
         if (!ofs) {
             err_msg = "Cannot create temporary .itkbin cache file: " + tmp_path;
             return false;
@@ -909,14 +951,14 @@ bool extract_root_builtin(const std::string& root_path,
                   static_cast<std::streamsize>(dead_mask.size() * sizeof(uint8_t)));
         if (!ofs.good()) {
             ofs.close();
-            std::remove(tmp_path.c_str());
+            remove_tmp_file(tmp_path);
             err_msg = "I/O write failure while writing .itkbin cache: " + tmp_path;
             return false;
         }
     }
 
     if (!atomic_rename_file(tmp_path, out_bin_path)) {
-        std::remove(tmp_path.c_str());
+        remove_tmp_file(tmp_path);
         err_msg = "Failed to finalize .itkbin cache file: " + out_bin_path;
         return false;
     }

@@ -86,7 +86,8 @@ struct PairwiseDiff {
     double mean_b = 0.0;
     double delta = 0.0;       // mean_b - mean_a
     bool delta_se_valid = false;
-    double delta_se = 0.0;    // sqrt(s_a^2 / N_a + s_b^2 / N_b)
+    double delta_se = 0.0;    // Overlap-aware propagated SEM difference
+    bool overlapping = false; // True when Region A and Region B share >= 1 pixel
     bool ratio_valid = false;
     double ratio = 0.0;       // mean_b / mean_a
     double pct_offset = 0.0;  // (mean_b / mean_a - 1.0) * 100.0
@@ -194,6 +195,20 @@ public:
         DataMode mode,
         bool include_zero) const;
 
+    // Exact overlap-aware standard error for Mean(reg_b) - Mean(reg_a).
+    // Uses exact disjoint partition (A \ O, B \ O, O = A \cap B) when ROIs overlap.
+    void compute_pairwise_delta_se(
+        const RegionDef& reg_a,
+        const RegionDef& reg_b,
+        int charge_idx,
+        DataMode mode,
+        bool include_zero,
+        const ChargeStatPoint& sa,
+        const ChargeStatPoint& sb,
+        double& out_se,
+        bool& out_se_valid,
+        bool& out_overlapping) const;
+
     RegionCompareBundle compare_regions(
         const std::vector<RegionDef>& regions,
         const std::vector<int>& charge_indices,
@@ -221,13 +236,6 @@ public:
         const std::vector<PixelReport>& pix_reports,
         DataMode mode,
         bool include_zero) const;
-
-    std::string generate_root_macro(
-        const std::vector<int>& charge_indices,
-        const std::vector<RegionDef>& regions,
-        const std::vector<PixelPin>& pixels,
-        DataMode mode,
-        bool include_zero = false) const;
 
     // Utility: discover nearby .root / .itkbin files
     static std::vector<std::string> discover_root_files(const std::string& app_dir);
@@ -261,5 +269,10 @@ private:
     mutable bool dead_list_ready_ = false;
     mutable std::vector<DeadPixelEntry> dead_list_;
 };
+
+#ifdef _WIN32
+std::wstring utf8_to_wide_path(const std::string& s);
+std::string wide_to_utf8_path(const std::wstring& w);
+#endif
 
 } // namespace itk

@@ -122,8 +122,8 @@ void main(uint3 dtid : SV_DispatchThreadID) {
             if ((include_zero == 0u && v <= 0.0f) || v < 0.0f) {
                 px = col_zero;
             } else {
-                int idx = (int)floor((v - vmin) * inv_span + 0.5f);
-                idx = clamp(idx, 0, 255);
+                float t = saturate((v - vmin) * inv_span);
+                int idx = clamp((int)floor(t * 255.0f + 0.5f), 0, 255);
                 px = g_lut[cmap_offset + (uint)idx];
             }
         }
@@ -131,8 +131,8 @@ void main(uint3 dtid : SV_DispatchThreadID) {
         float v = g_least[pid];
         px = col_dead;
         if (!isnan(v) && !isinf(v) && v >= 0.0f) {
-            int idx = (int)floor((v - vmin) * inv_span + 0.5f);
-            idx = clamp(idx, 0, 255);
+            float t = saturate((v - vmin) * inv_span);
+            int idx = clamp((int)floor(t * 255.0f + 0.5f), 0, 255);
             px = g_lut[cmap_offset + (uint)idx];
         }
     } else {
@@ -687,7 +687,7 @@ GpuMapResult DX11GpuEngine::render_chip_map(const GpuMapParams& params) {
     cb.include_zero = params.include_zero ? 1u : 0u;
     cb.swap_axes = params.swap_axes ? 1u : 0u;
     cb.vmin = vmin;
-    cb.inv_span = (vmax > vmin + 1e-6f) ? (255.0f / (vmax - vmin)) : 0.0f;
+    cb.inv_span = (vmax > vmin + 1e-6f) ? (1.0f / (vmax - vmin)) : 0.0f;
     cb.col_nan = params.dark_mode ? ColormapLUT::pack_rgba(32, 32, 35, 255)
                                   : ColormapLUT::pack_rgba(220, 220, 224, 255);
     cb.col_zero = params.dark_mode ? ColormapLUT::pack_rgba(20, 20, 22, 255)

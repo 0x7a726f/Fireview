@@ -62,6 +62,8 @@ public:
     void on_file_dropped(const std::string& path);
 
     void apply_theme(bool dark);
+    void set_dpi_scale(float scale);
+    void on_graphics_reset();
     bool is_dark_mode() const { return dark_mode_; }
 
     // Call once per frame inside main ImGui frame
@@ -91,15 +93,15 @@ private:
     void pin_pixel(int col, int row);
     void remove_pinned_pixel(int idx);
     void apply_preset_whole_chip();
-    void apply_preset_split_cols();
-    void apply_preset_irrad_rows();
+    void apply_preset_lr_halves();
+    void apply_preset_tb_halves();
+    void apply_preset_quadrants();
 
     // Actions & keyboard shortcuts
     void handle_global_shortcuts();
     void open_file_via_dialog();
     void export_comparison_csv();
     void export_dead_pixels_csv();
-    void export_root_macro();
 
     // Top-level workstation layout
     float render_main_menu_bar();
@@ -114,7 +116,6 @@ private:
     void render_tab_always_dead();
     void render_tab_profiles();
     void render_tab_publication_export();
-    void render_tab_export_root();
 
     // Publication Export Studio helpers
     PubExportContext build_pub_export_context() const;
@@ -140,6 +141,7 @@ private:
 
     // Theme & status
     bool dark_mode_ = true;
+    float dpi_scale_ = 1.0f;
     std::string status_msg_;
     bool status_is_error_ = false;
     double status_timer_ = 0.0;
@@ -161,7 +163,7 @@ private:
     bool show_dead_overlay_ = false;  // Overlay always-dead markers on ToT / LeastCharge layers
     bool show_dead_labels_ = false;   // Coordinate callouts for dead pixels (auto ON when N <= 40)
     bool show_ref_col_ = false;       // Optional vertical reference column guide (default OFF)
-    int  ref_col_ = 250;              // Column index when show_ref_col_ is enabled
+    int  ref_col_ = 200;              // Column index when show_ref_col_ is enabled
     float tex_vmin_ = 0.0f;
     float tex_vmax_ = 15.0f;
 
@@ -222,10 +224,8 @@ private:
     // Chart display options
     bool show_sigma_band_ = true;
     bool show_delta_se_bars_ = true;
-    bool show_delta_se_strip_ = true;
     bool hist_as_density_ = true;
     float plot_height_scale_ = 1.0f;
-    float delta_sub_ratios_[2] = {0.66f, 0.34f};
     int diff_reg_a_id_ = -1;
     int diff_reg_b_id_ = -1;
     int plot_reset_gen_ = 1;
@@ -257,16 +257,12 @@ private:
     std::vector<int> cached_all_reg_dead_;
     bool dirty_reg_dead_ = true;
 
-    // Export / CERN ROOT macro state
-    std::string root_macro_preview_;
-    bool dirty_macro_ = true;
-
-    // CERN Publication Export Studio state
+    // Publication Export Studio state
     bool request_focus_pub_tab_ = false;
     PubExportConfig pub_cfg_;
-    char pub_exp_tag_buf_[32] = "ATLAS";
-    int  pub_status_preset_ = 0; // 0=Internal, 1=Preliminary, 2=Work in Progress, 3=Simulation, 4=Custom
-    char pub_status_custom_buf_[64] = "Internal";
+    char pub_exp_tag_buf_[32] = "ITkPixV2";
+    int  pub_status_preset_ = 2; // 0=Internal, 1=Preliminary, 2=Work in Progress, 3=Simulation, 4=Custom
+    char pub_status_custom_buf_[64] = "Work in Progress";
     char pub_subtitle_buf_[160] = "";
     int  pub_res_preset_ = 1;    // 0=Slide (1200x800), 1=Publication (1800x1200), 2=Print 300-DPI (2400x1600)
     char pub_output_dir_buf_[512] = "";

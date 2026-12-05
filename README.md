@@ -19,10 +19,10 @@ It includes a built-in C++ `.root` reader and memory-mapped cache.
 
 - GPU-accelerated 2D chip map (DirectX 11 compute shaders with automatic CPU fallback), raw or ZOH-reconstructed data, charge sweep controls, axis toggle, and colormaps.
 - Multi-threaded `.root` reader, region analytics, incremental charge scrubbing, and parallel batch export.
-- Region selection and comparison with free X/Y zoom, mean, median, standard deviation, active/dead counts, efficiency, and 0.1-BC histograms.
-- Pixel inspector for pinning coordinates (`Col`, `Row`, or `pixID`) against regions or the whole chip.
+- Region selection and comparison with free X/Y zoom, mean, median, standard deviation, active/dead counts, active pixel fraction, overlap-aware statistical standard error, and 0.1-BC histograms.
+- Pixel inspector for pinning coordinates (`Col`, `Row`, or `pixID`) against regions or the whole chip with empirical pull [RMS] metrics.
 - Dead-pixel analysis with column/row histograms and CSV export.
-- Batch export of empirical plots as PNG, SVG, or CERN ROOT `.C` macros (no fit functions).
+- Unified Export tab for CSV data tables and batch figures as PNG, SVG, or CERN ROOT `.C` macros (no fit functions).
 
 ---
 
@@ -38,10 +38,10 @@ build\Fireview.exe
 ### Windows release package
 
 ```bat
-package_release.bat v1.4.5
+package_release.bat v1.5.0
 ```
 
-This creates `dist\Fireview_v1.4.5_win64.zip` (v1.4.5 increases interactive UI plot heights across every tab and adds `View -> Plot Height`).
+This creates `dist\Fireview_v1.5.0_win64.zip` (v1.5.0 removes the lower Delta SE plot, adds exact overlap-aware statistical SE and Welford accumulators, merges Export/CSV workflows, adds full Unicode Win32 path support and HiDPI scaling, and hardens reader/GPU bounds checking).
 
 ### CMake (Windows Win32 / DirectX 11)
 
