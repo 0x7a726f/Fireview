@@ -4,8 +4,8 @@
 101 ICON "fireview.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,4,3,0
- PRODUCTVERSION 1,4,3,0
+ FILEVERSION 1,4,4,0
+ PRODUCTVERSION 1,4,4,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -18,11 +18,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "ATLAS ITk Pixel Calibration"
             VALUE "FileDescription", "Fireview - ATLAS ITkPixV2 Calibration Masterboard"
-            VALUE "FileVersion", "1.4.3.0"
+            VALUE "FileVersion", "1.4.4.0"
             VALUE "InternalName", "Fireview"
             VALUE "OriginalFilename", "Fireview.exe"
             VALUE "ProductName", "Fireview"
-            VALUE "ProductVersion", "1.4.3.0"
+            VALUE "ProductVersion", "1.4.4.0"
         END
     END
     BLOCK "VarFileInfo"

@@ -221,6 +221,8 @@ private:
 
     // Chart display options
     bool show_sigma_band_ = true;
+    bool show_delta_se_bars_ = true;
+    bool show_delta_se_strip_ = true;
     bool hist_as_density_ = true;
     int diff_reg_a_id_ = -1;
     int diff_reg_b_id_ = -1;

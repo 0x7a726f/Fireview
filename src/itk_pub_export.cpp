@@ -426,10 +426,19 @@ std::string format_tick_label(double v, double step) {
         return std::to_string(static_cast<int64_t>(std::llround(v)));
     }
     int prec = 0;
-    if (step < 1e-3) prec = 4;
-    else if (step < 1e-2) prec = 3;
-    else if (step < 0.1) prec = 2;
-    else if (step < 1.0) {
+    if (step < 1e-4) {
+        double s100k = step * 100000.0;
+        prec = (std::fabs(s100k - std::round(s100k)) > 1e-4) ? 6 : 5;
+    } else if (step < 1e-3) {
+        double s10k = step * 10000.0;
+        prec = (std::fabs(s10k - std::round(s10k)) > 1e-4) ? 5 : 4;
+    } else if (step < 1e-2) {
+        double s1k = step * 1000.0;
+        prec = (std::fabs(s1k - std::round(s1k)) > 1e-4) ? 4 : 3;
+    } else if (step < 0.1) {
+        double s100 = step * 100.0;
+        prec = (std::fabs(s100 - std::round(s100)) > 1e-4) ? 3 : 2;
+    } else if (step < 1.0) {
         double s10 = step * 10.0;
         prec = (std::fabs(s10 - std::round(s10)) > 1e-4) ? 2 : 1;
     } else {
@@ -438,7 +447,9 @@ std::string format_tick_label(double v, double step) {
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(prec) << v;
     std::string out = oss.str();
-    if (out == "-0" || out == "-0.0" || out == "-0.00") out.erase(0, 1);
+    if (!out.empty() && out[0] == '-' && out.find_first_not_of("-0.") == std::string::npos) {
+        out.erase(0, 1);
+    }
     return out;
 }
 
@@ -1090,7 +1101,8 @@ void draw_axis_frame(PubCanvas& cv, const PlotFrame& f,
                      const TickSpec& xticks, const TickSpec& yticks,
                      const std::string& x_title, const std::string& y_title,
                      bool draw_grid, bool draw_bg_lab = false,
-                     double tick_font_scale = 1.0, bool show_x_title = true) {
+                     double tick_font_scale = 1.0, bool show_x_title = true,
+                     bool show_x_labels = true) {
     const double s = cv.scale();
     const double maj_len = 12.0 * s;
     const double min_len = 6.0 * s;
@@ -1119,9 +1131,11 @@ void draw_axis_frame(PubCanvas& cv, const PlotFrame& f,
         if (px < f.x - 0.5 || px > f.x + f.w + 0.5) continue;
         cv.draw_line(px, f.y + f.h, px, f.y + f.h - maj_len, kColBlack, maj_w);
         cv.draw_line(px, f.y,       px, f.y + maj_len,       kColBlack, maj_w);
-        cv.draw_text(px, f.y + f.h + 14.0 * s * tick_font_scale,
-                     format_tick_label(vx, xticks.step),
-                     tick_fs, kColBlack, AlignH::Center, AlignV::Top);
+        if (show_x_labels) {
+            cv.draw_text(px, f.y + f.h + 14.0 * s * tick_font_scale,
+                         format_tick_label(vx, xticks.step),
+                         tick_fs, kColBlack, AlignH::Center, AlignV::Top);
+        }
     }
 
     for (double vy : yticks.minor) {
@@ -2193,6 +2207,7 @@ void render_delta_tot_vs_charge(PubCanvas& cv, const ITKDataset& ds,
     };
     std::vector<DeltaPt> data_pts;
     double dmin = 0.0, dmax = 0.0;
+    double max_se = 0.0;
     double max_abs_delta = -1.0, max_abs_val = 0.0, max_abs_q = 0.0;
     bool has_sel = false;
     bool has_sel_ratio = false;
@@ -2213,6 +2228,7 @@ void render_delta_tot_vs_charge(PubCanvas& cv, const ITKDataset& ds,
             ? (cB[k].std_dev * cB[k].std_dev / static_cast<double>(cB[k].valid_count))
             : 0.0;
         const double se = std::sqrt(va + vb);
+        if (se > max_se) max_se = se;
         data_pts.push_back({cA[k].charge, d, se, prev_missing});
         prev_missing = false;
 
@@ -2260,38 +2276,54 @@ void render_delta_tot_vs_charge(PubCanvas& cv, const ITKDataset& ds,
 
     double yspan = dmax - dmin;
     if (yspan < 0.1) yspan = 0.5;
-    // Extra bottom room so lower-right legend sits completely unobstructed!
+    // Extra bottom room so lower-right legend sits unobstructed above zero line when needed
     const double ymin = dmin - yspan * 0.28;
     const double ymax = dmax + yspan * 0.22;
 
     Layout1D lay = make_1d_layout(cv, cfg);
-    lay.frame.xmin = xmin;
-    lay.frame.xmax = xmax;
-    lay.frame.ymin = ymin;
-    lay.frame.ymax = ymax;
+    const double s = cv.scale();
+    const double pad_gap = 16.0 * s;
+
+    PlotFrame f_top{};
+    f_top.x = lay.frame.x;
+    f_top.y = lay.frame.y;
+    f_top.w = lay.frame.w;
+    f_top.h = (lay.frame.h - pad_gap) * 0.72;
+    f_top.xmin = xmin;
+    f_top.xmax = xmax;
+    f_top.ymin = ymin;
+    f_top.ymax = ymax;
+
+    PlotFrame f_bot{};
+    f_bot.x = lay.frame.x;
+    f_bot.y = f_top.y + f_top.h + pad_gap;
+    f_bot.w = lay.frame.w;
+    f_bot.h = lay.frame.h - f_top.h - pad_gap;
+    f_bot.xmin = xmin;
+    f_bot.xmax = xmax;
+    f_bot.ymin = 0.0;
+    f_bot.ymax = (max_se > 0.0) ? (max_se * 1.28) : 0.01;
 
     const std::string sub = build_auto_subtitle(ds, cfg, ctx, false);
-    draw_atlas_header(cv, cfg, sub, lay.frame.x,
-                      cfg.stats_outside ? (lay.stats_x + lay.stats_w) : (lay.frame.x + lay.frame.w),
+    draw_atlas_header(cv, cfg, sub, f_top.x,
+                      cfg.stats_outside ? (lay.stats_x + lay.stats_w) : (f_top.x + f_top.w),
                       "Empirical Section Difference");
 
-    const TickSpec xt = compute_nice_ticks(lay.frame.xmin, lay.frame.xmax, 7, false);
-    const TickSpec yt = compute_nice_ticks(lay.frame.ymin, lay.frame.ymax, 6, false);
-    draw_axis_frame(cv, lay.frame, xt, yt, "Injected Charge [e-]",
-                    "Delta <ToT> (Region B - Region A) [25 ns BC]",
-                    true);
+    const TickSpec xt = compute_nice_ticks(xmin, xmax, 7, false);
+    const TickSpec yt_top = compute_nice_ticks(f_top.ymin, f_top.ymax, 5, false);
+    draw_axis_frame(cv, f_top, xt, yt_top, "",
+                    "Delta <ToT> (B - A) [25 ns BC]",
+                    true, false, 1.0, false, false);
 
-    const double s = cv.scale();
-    cv.push_clip(lay.frame.x, lay.frame.y, lay.frame.w, lay.frame.h);
+    // ---- Upper Pad: Delta <ToT> with +/-1 SE error bars ----
+    cv.push_clip(f_top.x, f_top.y, f_top.w, f_top.h);
 
-    // Dashed zero reference line
-    const double y0 = lay.frame.ty(0.0);
-    cv.draw_line(lay.frame.x, y0, lay.frame.x + lay.frame.w, y0, kColZeroDash, 1.8 * s, DashStyle::Dashed);
+    const double y0 = f_top.ty(0.0);
+    cv.draw_line(f_top.x, y0, f_top.x + f_top.w, y0, kColZeroDash, 1.8 * s, DashStyle::Dashed);
 
-    // Subtle vertical guide at selected Q
     if (!info.charges.empty()) {
-        const double qx = lay.frame.tx(info.charges[static_cast<size_t>(qi)]);
-        cv.draw_line(qx, lay.frame.y, qx, lay.frame.y + lay.frame.h,
+        const double qx = f_top.tx(info.charges[static_cast<size_t>(qi)]);
+        cv.draw_line(qx, f_top.y, qx, f_top.y + f_top.h,
                      kColZeroDash.with_alpha(110), 1.3 * s, DashStyle::Dashed);
     }
 
@@ -2299,27 +2331,40 @@ void render_delta_tot_vs_charge(PubCanvas& cv, const ITKDataset& ds,
     std::vector<Pt2> all_sp;
     all_sp.reserve(data_pts.size());
     for (const auto& dp : data_pts) {
-        const double px = lay.frame.tx(dp.q);
-        const double py = lay.frame.ty(dp.d);
-        if (dp.se > 0.0) {
-            cv.draw_line(px, lay.frame.ty(dp.d - dp.se), px, lay.frame.ty(dp.d + dp.se),
-                         kColCrimson.with_alpha(180), 1.6 * s);
-        }
+        const double px = f_top.tx(dp.q);
+        const double py = f_top.ty(dp.d);
         if (dp.valid_gap && !seg.empty()) {
-            if (seg.size() >= 2) cv.draw_polyline(seg, kColCrimson, 2.5 * s);
+            if (seg.size() >= 2) cv.draw_polyline(seg, kColCrimson, 2.4 * s);
             seg.clear();
         }
         seg.push_back({px, py});
         all_sp.push_back({px, py});
     }
-    if (seg.size() >= 2) cv.draw_polyline(seg, kColCrimson, 2.5 * s);
+    if (seg.size() >= 2) cv.draw_polyline(seg, kColCrimson, 2.4 * s);
     for (const auto& sp : all_sp) {
-        cv.draw_marker(sp.x, sp.y, 5.4 * s, MarkerShape::Circle, kColCrimson, kColWhite, 1.1 * s, false);
+        cv.draw_marker(sp.x, sp.y, 3.8 * s, MarkerShape::Circle, kColCrimson, kColWhite, 0.9 * s, false);
+    }
+    // Draw +/-1 SE bars on top so they remain crisp over lines/markers
+    for (const auto& dp : data_pts) {
+        if (dp.se <= 0.0) continue;
+        const double px = f_top.tx(dp.q);
+        const double py_lo = f_top.ty(dp.d - dp.se);
+        const double py_hi = f_top.ty(dp.d + dp.se);
+        const double bar_px = std::fabs(py_lo - py_hi);
+        cv.draw_line(px, py_lo, px, py_hi, kColCrimsonDk, 1.8 * s);
+        if (bar_px >= 3.8 * s) {
+            const double cap = 3.0 * s;
+            cv.draw_line(px - cap, py_lo, px + cap, py_lo, kColCrimsonDk, 1.4 * s);
+            cv.draw_line(px - cap, py_hi, px + cap, py_hi, kColCrimsonDk, 1.4 * s);
+        }
     }
 
     cv.pop_clip();
 
-    // Legend cleanly in lower-right corner (unobstructed from curve peak)
+    const double max_se_px = (f_top.ymax > f_top.ymin)
+        ? (max_se / (f_top.ymax - f_top.ymin) * f_top.h)
+        : 0.0;
+
     std::vector<LegendItem> leg;
     {
         LegendItem li{};
@@ -2338,7 +2383,67 @@ void render_delta_tot_vs_charge(PubCanvas& cv, const ITKDataset& ds,
         li.draw_line = true;
         leg.push_back(std::move(li));
     }
-    draw_legend(cv, lay.frame, leg, LegendCorner::LowerRight);
+    if (max_se > 0.0 && max_se_px < 4.2 * s) {
+        LegendItem li{};
+        li.label = "+/-1 SE bars < marker size (see lower panel)";
+        li.color = kColNavy;
+        li.marker = MarkerShape::None;
+        li.draw_line = false;
+        leg.push_back(std::move(li));
+    }
+    draw_legend(cv, f_top, leg, LegendCorner::LowerRight);
+
+    // ---- Lower Pad: Magnified Standard Error SE(Delta) vs Charge ----
+    const TickSpec yt_bot = compute_nice_ticks(f_bot.ymin, f_bot.ymax, 3, false);
+    draw_axis_frame(cv, f_bot, xt, yt_bot, "Injected Charge [e-]", "SE(Delta) [BC]",
+                    true, false, 0.92, true, true);
+
+    cv.push_clip(f_bot.x, f_bot.y, f_bot.w, f_bot.h);
+    if (!info.charges.empty()) {
+        const double qx = f_bot.tx(info.charges[static_cast<size_t>(qi)]);
+        cv.draw_line(qx, f_bot.y, qx, f_bot.y + f_bot.h,
+                     kColZeroDash.with_alpha(110), 1.3 * s, DashStyle::Dashed);
+    }
+
+    const double base_y = f_bot.ty(0.0);
+    std::vector<Pt2> se_seg;
+    std::vector<Pt2> se_pts;
+    se_pts.reserve(data_pts.size());
+    auto flush_se_seg = [&]() {
+        if (se_seg.size() >= 2) {
+            std::vector<Pt2> poly = se_seg;
+            poly.push_back({se_seg.back().x, base_y});
+            poly.push_back({se_seg.front().x, base_y});
+            cv.fill_polygon(poly, kColNavy.with_alpha(38));
+            cv.draw_polyline(se_seg, kColNavy, 2.2 * s);
+        }
+        se_seg.clear();
+    };
+    for (const auto& dp : data_pts) {
+        if (dp.valid_gap && !se_seg.empty()) {
+            flush_se_seg();
+        }
+        const double px = f_bot.tx(dp.q);
+        const double py = f_bot.ty(dp.se);
+        se_seg.push_back({px, py});
+        se_pts.push_back({px, py});
+    }
+    flush_se_seg();
+    for (const auto& sp : se_pts) {
+        cv.draw_marker(sp.x, sp.y, 3.2 * s, MarkerShape::Circle, kColNavy, kColWhite, 0.8 * s, false);
+    }
+
+    const std::string se_note = "SE = sqrt(s_A^2/N_A + s_B^2/N_B)";
+    const double note_fs = 15.0 * s;
+    const double note_w = estimate_text_width(se_note, note_fs, false) + 12.0 * s;
+    const double note_h = 22.0 * s;
+    const double note_x = f_bot.x + f_bot.w - note_w - 14.0 * s;
+    const double note_y = f_bot.y + 8.0 * s;
+    cv.fill_rect(note_x, note_y, note_w, note_h, kColWhite.with_alpha(228));
+    cv.draw_text(note_x + note_w * 0.5, note_y + note_h * 0.5, se_note,
+                 note_fs, kColTextMuted, AlignH::Center, AlignV::Middle);
+
+    cv.pop_clip();
 
     if (cfg.stats_outside) {
         const double qsel = (!info.charges.empty()) ? info.charges[static_cast<size_t>(qi)] : 0.0;
@@ -2348,14 +2453,11 @@ void render_delta_tot_vs_charge(PubCanvas& cv, const ITKDataset& ds,
         s0.header = "Difference Summary";
         s0.has_accent = true;
         s0.accent = kColCrimson;
-        const std::string delta_q_str = has_sel
-            ? (sel_se > 0.0
-                   ? (fmt_fixed(sel_delta, 4) + " +/- " + fmt_fixed(sel_se, 4))
-                   : (fmt_fixed(sel_delta, 4) + " BC"))
-            : "N/A";
         s0.rows = {
             {"Selected Q", fmt_charge_e(qsel)},
-            {"Delta @ Q", delta_q_str},
+            {"Delta @ Q", has_sel ? (fmt_fixed(sel_delta, 4) + " BC") : "N/A"},
+            {"SE(Delta) @ Q", (has_sel && sel_se > 0.0) ? ("+/- " + fmt_fixed(sel_se, 4) + " BC") : "N/A"},
+            {"Max SE", (max_se > 0.0) ? (fmt_fixed(max_se, 4) + " BC") : "N/A"},
             {"Ratio B/A @ Q", (has_sel && has_sel_ratio) ? fmt_fixed(sel_ratio, 4) : "N/A"},
             {"Max |Delta|", (max_abs_delta >= 0.0) ? (fmt_fixed(max_abs_val, 4) + " BC") : "N/A"},
             {"Peak Charge", (max_abs_delta >= 0.0) ? fmt_charge_e(max_abs_q) : "N/A"},
@@ -3719,30 +3821,60 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
         oss << "    }\n";
     }
     if (is_sel(PubDiagramId::DeltaToTvsCharge) && ctx.visible_regions.size() >= 2) {
-        oss << "    // [05] Empirical Delta <ToT> Difference (Region B - A) with +/- 1 SE\n";
+        oss << "    // [05] Empirical Delta <ToT> Difference (Region B - A) with +/- 1 SE & SE(Q) Lower Pad\n";
         oss << "    if (nReg >= 2) {\n";
         oss << "        TCanvas c(\"c05\", \"Delta ToT vs Charge\", W, H);\n";
         oss << "        auto* g = new TGraphErrors();\n";
-        oss << "        g->SetTitle(\";Injected Charge [e-];Delta <ToT> (B - A) [BC]\");\n";
-        oss << "        g->SetLineColor(kRed+1); g->SetMarkerColor(kRed+1); g->SetMarkerStyle(20); g->SetLineWidth(2);\n";
+        oss << "        auto* gse = new TGraph();\n";
+        oss << "        double seMax = 0.0;\n";
         oss << "        int pt = 0;\n";
         oss << "        for (int k = 0; k < nQ; ++k) if (regCnt[DIFF_A][k] > 0 && regCnt[DIFF_B][k] > 0) {\n";
         oss << "            double d = regMean[DIFF_B][k] - regMean[DIFF_A][k];\n";
         oss << "            double va = (regCnt[DIFF_A][k] > 1) ? (std::max(0.0, regM2[DIFF_A][k] / (regCnt[DIFF_A][k] - 1)) / regCnt[DIFF_A][k]) : 0.0;\n";
         oss << "            double vb = (regCnt[DIFF_B][k] > 1) ? (std::max(0.0, regM2[DIFF_B][k] / (regCnt[DIFF_B][k] - 1)) / regCnt[DIFF_B][k]) : 0.0;\n";
+        oss << "            double se = std::sqrt(va + vb);\n";
+        oss << "            if (se > seMax) seMax = se;\n";
         oss << "            g->SetPoint(pt, uCharges[k], d);\n";
-        oss << "            g->SetPointError(pt, 0.0, std::sqrt(va + vb));\n";
+        oss << "            g->SetPointError(pt, 0.0, se);\n";
+        oss << "            gse->SetPoint(pt, uCharges[k], se);\n";
         oss << "            ++pt;\n";
         oss << "        }\n";
+        oss << "        const double xLo = (nQ >= 2) ? std::max(0.0, uCharges.front() - (uCharges.back() - uCharges.front()) * 0.04) : 0.0;\n";
+        oss << "        const double xHi = (nQ >= 2) ? (uCharges.back() + (uCharges.back() - uCharges.front()) * 0.04) : 1000.0;\n";
+        oss << "        c.cd();\n";
+        oss << "        auto* pTop = new TPad(\"p05_top\", \"\", 0.0, 0.34, 1.0, 0.87);\n";
+        oss << "        pTop->SetLeftMargin(0.15); pTop->SetRightMargin(0.06);\n";
+        oss << "        pTop->SetTopMargin(0.02); pTop->SetBottomMargin(0.03);\n";
+        oss << "        pTop->SetGrid(0, 0); pTop->SetTickx(1); pTop->SetTicky(1); pTop->Draw(); pTop->cd();\n";
+        oss << "        g->SetTitle(\";;Delta <ToT> (B - A) [BC]\");\n";
+        oss << "        g->SetLineColor(kRed+1); g->SetMarkerColor(kRed+1); g->SetMarkerStyle(20); g->SetMarkerSize(0.75); g->SetLineWidth(2);\n";
         oss << "        g->Draw(\"APL\");\n";
+        oss << "        g->GetXaxis()->SetLimits(xLo, xHi);\n";
+        oss << "        g->GetXaxis()->SetLabelSize(0.0);\n";
+        oss << "        g->GetYaxis()->SetLabelSize(0.072); g->GetYaxis()->SetTitleSize(0.082); g->GetYaxis()->SetTitleOffset(0.82);\n";
         oss << "        if (nQ >= 2) {\n";
-        oss << "            auto* zline = new TLine(uCharges.front(), 0.0, uCharges.back(), 0.0);\n";
+        oss << "            auto* zline = new TLine(xLo, 0.0, xHi, 0.0);\n";
         oss << "            zline->SetLineStyle(2); zline->SetLineColor(kGray+1); zline->Draw(\"same\");\n";
         oss << "        }\n";
-        oss << "        TLegend leg(0.50, 0.18, 0.88, 0.30);\n";
-        oss << "        leg.SetBorderSize(0); leg.SetFillStyle(0);\n";
+        oss << "        TLegend leg(0.46, 0.08, 0.91, 0.24);\n";
+        oss << "        leg.SetBorderSize(0); leg.SetFillStyle(0); leg.SetTextSize(0.062);\n";
         oss << "        leg.AddEntry(g, Form(\"%s - %s (+/- 1 SE)\", regions[DIFF_B].name.c_str(), regions[DIFF_A].name.c_str()), \"lp\");\n";
-        oss << "        leg.Draw(); DrawAtlasHeader(\"" << sub_str_all << "\");\n";
+        oss << "        leg.Draw();\n";
+        oss << "        c.cd();\n";
+        oss << "        auto* pBot = new TPad(\"p05_bot\", \"\", 0.0, 0.0, 1.0, 0.34);\n";
+        oss << "        pBot->SetLeftMargin(0.15); pBot->SetRightMargin(0.06);\n";
+        oss << "        pBot->SetTopMargin(0.03); pBot->SetBottomMargin(0.36);\n";
+        oss << "        pBot->SetGrid(0, 0); pBot->SetTickx(1); pBot->SetTicky(1); pBot->Draw(); pBot->cd();\n";
+        oss << "        gse->SetTitle(\";Injected Charge [e-];SE(Delta) [BC]\");\n";
+        oss << "        gse->SetLineColor(kBlue+2); gse->SetMarkerColor(kBlue+2); gse->SetMarkerStyle(20); gse->SetMarkerSize(0.65); gse->SetLineWidth(2);\n";
+        oss << "        gse->Draw(\"APL\");\n";
+        oss << "        gse->GetXaxis()->SetLimits(xLo, xHi);\n";
+        oss << "        gse->SetMinimum(0.0);\n";
+        oss << "        if (seMax > 0.0) gse->SetMaximum(seMax * 1.25);\n";
+        oss << "        gse->GetYaxis()->SetNdivisions(504);\n";
+        oss << "        gse->GetYaxis()->SetLabelSize(0.105); gse->GetYaxis()->SetTitleSize(0.115); gse->GetYaxis()->SetTitleOffset(0.55);\n";
+        oss << "        gse->GetXaxis()->SetLabelSize(0.110); gse->GetXaxis()->SetTitleSize(0.125); gse->GetXaxis()->SetTitleOffset(1.15);\n";
+        oss << "        c.cd(); DrawAtlasHeader(\"" << sub_str_all << "\");\n";
         oss << "        c.SaveAs(\"05_delta_tot_vs_charge_root.pdf\");\n";
         oss << "    }\n";
     }

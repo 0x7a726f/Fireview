@@ -38,10 +38,10 @@ build\Fireview.exe
 ### Windows release package
 
 ```bat
-package_release.bat v1.4.3
+package_release.bat v1.4.4
 ```
 
-This creates `dist\Fireview_v1.4.3_win64.zip`.
+This creates `dist\Fireview_v1.4.4_win64.zip` (v1.4.4 adds a live `Delta +/- SE` readout, linked `SE(Q)` strip, hover uncertainty tooltips, and a two-pad Figure 05 layout).
 
 ### CMake (Windows Win32 / DirectX 11)
 

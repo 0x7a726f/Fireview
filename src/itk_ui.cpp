@@ -3174,7 +3174,7 @@ void MasterboardApp::render_tab_regions_compare() {
         last_hist_q_ = charge_idx_;
     }
 
-    // ---- ImPlot 3: Pairwise Delta <ToT> Curve ----
+    // ---- ImPlot 3: Pairwise Delta <ToT> Curve + Linked SE(Q) Strip ----
     if (cached_reg_bundle_.regions.size() >= 2) {
         const auto& regs = cached_reg_bundle_.regions;
         int nr = static_cast<int>(regs.size());
@@ -3182,6 +3182,63 @@ void MasterboardApp::render_tab_regions_compare() {
         resolve_diff_pair_indices(idx_a, idx_b);
         diff_reg_a_id_ = regs[idx_a].region.id;
         diff_reg_b_id_ = regs[idx_b].region.id;
+
+        const auto& ca = regs[idx_a].full_curve;
+        const auto& cb = regs[idx_b].full_curve;
+        int n = static_cast<int>((std::min)(ca.size(), cb.size()));
+        std::vector<double> xs(n), ds(n), se_vals(n, std::numeric_limits<double>::quiet_NaN());
+        std::vector<double> err_xs, err_ys, err_se, range_vals;
+        err_xs.reserve(n);
+        err_ys.reserve(n);
+        err_se.reserve(n);
+        range_vals.reserve(n * 2);
+
+        double se_max = 0.0;
+        bool cur_valid = false, cur_se_valid = false;
+        double cur_delta = 0.0, cur_se = 0.0, cur_sa = 0.0, cur_sb = 0.0;
+        double cur_mean_a = 0.0, cur_mean_b = 0.0;
+        int cur_na = 0, cur_nb = 0;
+
+        for (int i = 0; i < n; ++i) {
+            xs[i] = ca[i].charge;
+            if (ca[i].has_value && cb[i].has_value) {
+                const double d = cb[i].mean - ca[i].mean;
+                ds[i] = d;
+                const double va = (ca[i].valid_count > 1)
+                    ? (ca[i].std_dev * ca[i].std_dev / static_cast<double>(ca[i].valid_count))
+                    : 0.0;
+                const double vb = (cb[i].valid_count > 1)
+                    ? (cb[i].std_dev * cb[i].std_dev / static_cast<double>(cb[i].valid_count))
+                    : 0.0;
+                const double se = std::sqrt(va + vb);
+                const bool se_ok = (ca[i].valid_count > 1 || cb[i].valid_count > 1);
+                if (se_ok) {
+                    se_vals[i] = se;
+                    if (se > se_max) se_max = se;
+                }
+                range_vals.push_back(d - se);
+                range_vals.push_back(d + se);
+                if (se > 0.0) {
+                    err_xs.push_back(xs[i]);
+                    err_ys.push_back(d);
+                    err_se.push_back(se);
+                }
+                if (i == charge_idx_) {
+                    cur_valid = true;
+                    cur_delta = d;
+                    cur_se = se;
+                    cur_se_valid = se_ok;
+                    cur_mean_a = ca[i].mean;
+                    cur_mean_b = cb[i].mean;
+                    cur_sa = ca[i].std_dev;
+                    cur_sb = cb[i].std_dev;
+                    cur_na = ca[i].valid_count;
+                    cur_nb = cb[i].valid_count;
+                }
+            } else {
+                ds[i] = std::numeric_limits<double>::quiet_NaN();
+            }
+        }
 
         ImGui::AlignTextToFramePadding();
         ImGui::TextDisabled("Delta:");
@@ -3220,38 +3277,45 @@ void MasterboardApp::render_tab_regions_compare() {
             ImGui::EndCombo();
         }
 
-        const auto& ca = regs[idx_a].full_curve;
-        const auto& cb = regs[idx_b].full_curve;
-        int n = static_cast<int>((std::min)(ca.size(), cb.size()));
-        std::vector<double> xs(n), ds(n);
-        std::vector<double> err_xs, err_ys, err_se, range_vals;
-        err_xs.reserve(n);
-        err_ys.reserve(n);
-        err_se.reserve(n);
-        range_vals.reserve(n * 2);
-        for (int i = 0; i < n; ++i) {
-            xs[i] = ca[i].charge;
-            if (ca[i].has_value && cb[i].has_value) {
-                const double d = cb[i].mean - ca[i].mean;
-                ds[i] = d;
-                const double va = (ca[i].valid_count > 1)
-                    ? (ca[i].std_dev * ca[i].std_dev / static_cast<double>(ca[i].valid_count))
-                    : 0.0;
-                const double vb = (cb[i].valid_count > 1)
-                    ? (cb[i].std_dev * cb[i].std_dev / static_cast<double>(cb[i].valid_count))
-                    : 0.0;
-                const double se = std::sqrt(va + vb);
-                range_vals.push_back(d - se);
-                range_vals.push_back(d + se);
-                if (se > 0.0) {
-                    err_xs.push_back(xs[i]);
-                    err_ys.push_back(d);
-                    err_se.push_back(se);
-                }
-            } else {
-                ds[i] = std::numeric_limits<double>::quiet_NaN();
-            }
+        // Controls & live Delta +/- SE readout
+        ImGui::Checkbox("+/-1 SE bars", &show_delta_se_bars_);
+        draw_help_tooltip("Draw +/-1 Standard Error bars on the Delta curve (NOTE: with large N, SE is often smaller than marker size).");
+        ImGui::SameLine(0.0f, 8.0f);
+        if (ImGui::Checkbox("SE(Q) strip", &show_delta_se_strip_)) {
+            ++diff_scale_gen_;
         }
+        draw_help_tooltip("Show linked lower plot of Standard Error SE(Delta) vs Injected Charge so sub-pixel SE bars remain readable.");
+        ImGui::SameLine(0.0f, 10.0f);
+        push_mono_font();
+        ImGui::AlignTextToFramePadding();
+        if (cur_valid) {
+            ImVec4 dc = cur_delta >= 0.0
+                ? (dark_mode_ ? ImVec4(0.36f, 0.76f, 0.50f, 1.0f) : ImVec4(0.10f, 0.50f, 0.26f, 1.0f))
+                : (dark_mode_ ? ImVec4(0.88f, 0.40f, 0.38f, 1.0f) : ImVec4(0.72f, 0.16f, 0.16f, 1.0f));
+            if (cur_se_valid) {
+                ImGui::TextColored(dc, "Delta @ Q = %+.4f", cur_delta);
+                ImGui::SameLine(0.0f, 4.0f);
+                ImGui::Text("+/- %.4f BC (SE)", cur_se);
+            } else {
+                ImGui::TextColored(dc, "Delta @ Q = %+.4f BC", cur_delta);
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::BeginTooltip();
+                ImGui::Text("Q = %s", format_charge(info.charges[charge_idx_]).c_str());
+                ImGui::Text("Mean A: %.4f +/- %.4f BC (N=%d)", cur_mean_a, cur_sa, cur_na);
+                ImGui::Text("Mean B: %.4f +/- %.4f BC (N=%d)", cur_mean_b, cur_sb, cur_nb);
+                if (cur_se_valid) {
+                    ImGui::Text("SE = sqrt(s_A^2/N_A + s_B^2/N_B) = %.5f BC", cur_se);
+                    if (cur_se > 1e-12) {
+                        ImGui::Text("Significance |Delta|/SE = %.1f sigma", std::fabs(cur_delta) / cur_se);
+                    }
+                }
+                ImGui::EndTooltip();
+            }
+        } else {
+            ImGui::TextDisabled("Delta @ Q = --");
+        }
+        pop_mono_font();
 
         const bool reset_diff = reset_tab0 || (applied_diff_gen_ != diff_scale_gen_);
         const ImPlotCond diff_y_cond = reset_diff ? ImPlotCond_Always : ImPlotCond_Once;
@@ -3260,46 +3324,129 @@ void MasterboardApp::render_tab_regions_compare() {
             compute_robust_y_range(range_vals, false, diff_ylo, diff_yhi, 0.25);
         }
 
-        if (ImPlot::BeginPlot("Delta Mean ToT (B - A)", ImVec2(-1.0f, 165.0f))) {
-            ImPlot::SetupAxes("Injected Charge [e-]", "Delta <ToT> [BC]");
-            ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, q_max_axis, plot_cond);
-            ImPlot::SetupAxisLimits(ImAxis_Y1, diff_ylo, diff_yhi, diff_y_cond);
-            ImPlot::SetupLegend(ImPlotLocation_SouthEast, ImPlotLegendFlags_None);
-
-            double zero_y = 0.0;
-            ImPlotSpec zspec;
-            zspec.LineColor = ImVec4(0.55f, 0.55f, 0.58f, 0.60f);
-            zspec.LineWeight = 1.0f;
-            zspec.Flags = ImPlotInfLinesFlags_Horizontal | ImPlotItemFlags_NoLegend | ImPlotItemFlags_NoFit;
-            ImPlot::PlotInfLines("##ZeroRef", &zero_y, 1, zspec);
-
-            double cur_q = info.charges[charge_idx_];
-            ImPlotSpec vspec;
-            vspec.LineColor = dark_mode_ ? ImVec4(0.85f, 0.72f, 0.25f, 0.75f) : ImVec4(0.65f, 0.45f, 0.05f, 0.75f);
-            vspec.LineWeight = 1.2f;
-            vspec.Flags = ImPlotItemFlags_NoLegend | ImPlotItemFlags_NoFit;
-            ImPlot::PlotInfLines("##CurQDiff", &cur_q, 1, vspec);
-
-            if (!err_xs.empty()) {
-                ImPlotSpec espec;
-                espec.LineColor = ImVec4(0.85f, 0.45f, 0.14f, 0.72f);
-                espec.LineWeight = 1.2f;
-                espec.Size = 3.0f;
-                espec.Flags = ImPlotItemFlags_NoLegend;
-                ImPlot::PlotErrorBars("##DeltaSE", err_xs.data(), err_ys.data(), err_se.data(),
-                                      static_cast<int>(err_xs.size()), espec);
+        auto draw_delta_hover_tooltip = [&]() {
+            if (!ImPlot::IsPlotHovered() || n <= 0) return;
+            const double mx = ImPlot::GetPlotMousePos().x;
+            int best_i = -1;
+            double best_dist = (std::numeric_limits<double>::max)();
+            for (int i = 0; i < n; ++i) {
+                if (!std::isfinite(ds[i])) continue;
+                const double dist = std::fabs(xs[i] - mx);
+                if (dist < best_dist) {
+                    best_dist = dist;
+                    best_i = i;
+                }
             }
+            if (best_i >= 0) {
+                const auto& pa = ca[best_i];
+                const auto& pb = cb[best_i];
+                const double d = ds[best_i];
+                const double se = std::isfinite(se_vals[best_i]) ? se_vals[best_i] : 0.0;
+                ImGui::BeginTooltip();
+                ImGui::Text("Q = %s", format_charge(xs[best_i]).c_str());
+                if (std::isfinite(se_vals[best_i])) {
+                    ImGui::Text("Delta (B - A) = %+.4f +/- %.4f BC (SE)", d, se);
+                } else {
+                    ImGui::Text("Delta (B - A) = %+.4f BC", d);
+                }
+                ImGui::Text("A: %.4f BC (N=%d) | B: %.4f BC (N=%d)",
+                            pa.mean, pa.valid_count, pb.mean, pb.valid_count);
+                if (std::isfinite(se_vals[best_i]) && se > 1e-12) {
+                    ImGui::Text("|Delta|/SE = %.1f sigma", std::fabs(d) / se);
+                }
+                ImGui::EndTooltip();
+            }
+        };
 
-            ImPlotSpec dspec;
-            dspec.LineColor = ImVec4(0.85f, 0.45f, 0.14f, 1.0f);
-            dspec.LineWeight = 1.8f;
-            dspec.Marker = ImPlotMarker_Diamond;
-            dspec.MarkerSize = 3.2f;
-            dspec.Flags = ImPlotLineFlags_SkipNaN;
-            std::string dtitle = regs[idx_b].region.name + " - " + regs[idx_a].region.name + " (+/- 1 SE)";
-            ImPlot::PlotLine(dtitle.c_str(), xs.data(), ds.data(), n, dspec);
-            ImPlot::EndPlot();
+        auto draw_delta_main_plot = [&](const char* title, ImVec2 sz, bool hide_x_labels) {
+            ImPlotFlags pflags = hide_x_labels ? ImPlotFlags_NoTitle : ImPlotFlags_None;
+            if (ImPlot::BeginPlot(title, sz, pflags)) {
+                ImPlot::SetupAxes(hide_x_labels ? nullptr : "Injected Charge [e-]",
+                                  "Delta <ToT> [BC]",
+                                  hide_x_labels ? ImPlotAxisFlags_NoTickLabels : ImPlotAxisFlags_None,
+                                  ImPlotAxisFlags_None);
+                ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, q_max_axis, plot_cond);
+                ImPlot::SetupAxisLimits(ImAxis_Y1, diff_ylo, diff_yhi, diff_y_cond);
+                ImPlot::SetupLegend(ImPlotLocation_SouthEast, ImPlotLegendFlags_None);
+
+                double zero_y = 0.0;
+                ImPlotSpec zspec;
+                zspec.LineColor = ImVec4(0.55f, 0.55f, 0.58f, 0.60f);
+                zspec.LineWeight = 1.0f;
+                zspec.Flags = ImPlotInfLinesFlags_Horizontal | ImPlotItemFlags_NoLegend | ImPlotItemFlags_NoFit;
+                ImPlot::PlotInfLines("##ZeroRef", &zero_y, 1, zspec);
+
+                double cur_q = info.charges[charge_idx_];
+                ImPlotSpec vspec;
+                vspec.LineColor = dark_mode_ ? ImVec4(0.85f, 0.72f, 0.25f, 0.75f) : ImVec4(0.65f, 0.45f, 0.05f, 0.75f);
+                vspec.LineWeight = 1.2f;
+                vspec.Flags = ImPlotItemFlags_NoLegend | ImPlotItemFlags_NoFit;
+                ImPlot::PlotInfLines("##CurQDiff", &cur_q, 1, vspec);
+
+                ImPlotSpec dspec;
+                dspec.LineColor = ImVec4(0.85f, 0.45f, 0.14f, 1.0f);
+                dspec.LineWeight = 1.8f;
+                dspec.Marker = ImPlotMarker_Diamond;
+                dspec.MarkerSize = 2.4f;
+                dspec.Flags = ImPlotLineFlags_SkipNaN;
+                std::string dtitle = regs[idx_b].region.name + " - " + regs[idx_a].region.name +
+                                     (show_delta_se_bars_ ? " (+/- 1 SE)" : "");
+                ImPlot::PlotLine(dtitle.c_str(), xs.data(), ds.data(), n, dspec);
+
+                if (show_delta_se_bars_ && !err_xs.empty()) {
+                    ImPlotSpec espec;
+                    espec.LineColor = dark_mode_ ? ImVec4(1.0f, 0.78f, 0.35f, 0.92f)
+                                                 : ImVec4(0.55f, 0.14f, 0.05f, 0.92f);
+                    espec.LineWeight = 1.4f;
+                    espec.Size = 4.0f;
+                    espec.Flags = ImPlotItemFlags_NoLegend;
+                    ImPlot::PlotErrorBars("##DeltaSE", err_xs.data(), err_ys.data(), err_se.data(),
+                                          static_cast<int>(err_xs.size()), espec);
+                }
+
+                draw_delta_hover_tooltip();
+                ImPlot::EndPlot();
+            }
+        };
+
+        if (show_delta_se_strip_) {
+            float row_ratios[2] = {0.66f, 0.34f};
+            if (ImPlot::BeginSubplots("##DeltaWithSESubplots", 2, 1, ImVec2(-1.0f, 240.0f),
+                                      ImPlotSubplotFlags_LinkAllX | ImPlotSubplotFlags_NoTitle,
+                                      row_ratios)) {
+                draw_delta_main_plot("Delta Mean ToT (B - A)", ImVec2(-1.0f, 0.0f), true);
+
+                if (ImPlot::BeginPlot("##DeltaSEPlot", ImVec2(-1.0f, 0.0f), ImPlotFlags_NoTitle)) {
+                    const double se_yhi = (se_max > 0.0) ? (se_max * 1.25) : 0.01;
+                    ImPlot::SetupAxes("Injected Charge [e-]", "SE [BC]");
+                    ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, q_max_axis, plot_cond);
+                    ImPlot::SetupAxisLimits(ImAxis_Y1, 0.0, se_yhi, diff_y_cond);
+                    ImPlot::SetupLegend(ImPlotLocation_NorthEast, ImPlotLegendFlags_None);
+
+                    double cur_q = info.charges[charge_idx_];
+                    ImPlotSpec vspec;
+                    vspec.LineColor = dark_mode_ ? ImVec4(0.85f, 0.72f, 0.25f, 0.75f) : ImVec4(0.65f, 0.45f, 0.05f, 0.75f);
+                    vspec.LineWeight = 1.2f;
+                    vspec.Flags = ImPlotItemFlags_NoLegend | ImPlotItemFlags_NoFit;
+                    ImPlot::PlotInfLines("##CurQSE", &cur_q, 1, vspec);
+
+                    ImPlotSpec se_spec;
+                    se_spec.LineColor = dark_mode_ ? ImVec4(0.38f, 0.74f, 0.96f, 1.0f) : ImVec4(0.08f, 0.36f, 0.65f, 1.0f);
+                    se_spec.LineWeight = 1.7f;
+                    se_spec.Marker = ImPlotMarker_Circle;
+                    se_spec.MarkerSize = 2.2f;
+                    se_spec.Flags = ImPlotLineFlags_SkipNaN;
+                    ImPlot::PlotLine("SE(Delta) [BC]", xs.data(), se_vals.data(), n, se_spec);
+
+                    draw_delta_hover_tooltip();
+                    ImPlot::EndPlot();
+                }
+                ImPlot::EndSubplots();
+            }
+        } else {
+            draw_delta_main_plot("Delta Mean ToT (B - A)", ImVec2(-1.0f, 165.0f), false);
         }
+
         if (reset_diff) {
             applied_diff_gen_ = diff_scale_gen_;
         }
@@ -3358,7 +3505,16 @@ void MasterboardApp::render_tab_regions_compare() {
                     }
                     ImGui::TableNextColumn(); ImGui::Text("%d", rr.n_dead_all_pulses);
                     ImGui::TableNextColumn();
-                    if (s.has_value) ImGui::Text("%.3f", s.mean); else ImGui::TextDisabled("--");
+                    if (s.has_value) {
+                        ImGui::Text("%.3f", s.mean);
+                        if (s.valid_count > 1 && ImGui::IsItemHovered()) {
+                            const double sem = s.std_dev / std::sqrt(static_cast<double>(s.valid_count));
+                            ImGui::SetTooltip("Mean = %.4f +/- %.4f BC (SE = Std / sqrt(%d))",
+                                              s.mean, sem, s.valid_count);
+                        }
+                    } else {
+                        ImGui::TextDisabled("--");
+                    }
                     ImGui::TableNextColumn();
                     if (s.has_value) ImGui::Text("%.3f", s.std_dev); else ImGui::TextDisabled("--");
                     ImGui::TableNextColumn();
@@ -3376,15 +3532,16 @@ void MasterboardApp::render_tab_regions_compare() {
         push_mono_font();
         if (ImGui::BeginTable("##PairwiseTbl", 8,
                               ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
-                              ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp,
+                              ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX |
+                              ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp,
                               ImVec2(0.0f, 135.0f))) {
             ImGui::TableSetupScrollFreeze(0, 1);
             ImGui::TableSetupColumn("Charge",   ImGuiTableColumnFlags_WidthFixed, 56.0f);
-            ImGui::TableSetupColumn("Pair",     ImGuiTableColumnFlags_WidthStretch, 1.6f);
+            ImGui::TableSetupColumn("Pair",     ImGuiTableColumnFlags_WidthStretch, 1.4f);
             ImGui::TableSetupColumn("Mean A",   ImGuiTableColumnFlags_WidthFixed, 54.0f);
             ImGui::TableSetupColumn("Mean B",   ImGuiTableColumnFlags_WidthFixed, 54.0f);
-            ImGui::TableSetupColumn("Delta",    ImGuiTableColumnFlags_WidthFixed, 58.0f);
-            ImGui::TableSetupColumn("SE",       ImGuiTableColumnFlags_WidthFixed, 52.0f);
+            ImGui::TableSetupColumn("Delta",    ImGuiTableColumnFlags_WidthFixed, 64.0f);
+            ImGui::TableSetupColumn("+/-SE",    ImGuiTableColumnFlags_WidthFixed, 58.0f);
             ImGui::TableSetupColumn("Ratio",    ImGuiTableColumnFlags_WidthFixed, 54.0f);
             ImGui::TableSetupColumn("% Off",    ImGuiTableColumnFlags_WidthFixed, 58.0f);
             ImGui::TableHeadersRow();
@@ -3406,12 +3563,24 @@ void MasterboardApp::render_tab_regions_compare() {
                     ImVec4 dc = pw.delta >= 0.0
                                     ? (dark_mode_ ? ImVec4(0.36f, 0.76f, 0.50f, 1.0f) : ImVec4(0.10f, 0.50f, 0.26f, 1.0f))
                                     : (dark_mode_ ? ImVec4(0.88f, 0.40f, 0.38f, 1.0f) : ImVec4(0.72f, 0.16f, 0.16f, 1.0f));
-                    ImGui::TextColored(dc, "%+.3f", pw.delta);
+                    ImGui::TextColored(dc, "%+.4f", pw.delta);
                 } else {
                     ImGui::TextDisabled("--");
                 }
                 ImGui::TableNextColumn();
-                if (pw.valid && pw.delta_se_valid) ImGui::Text("%.4f", pw.delta_se); else ImGui::TextDisabled("--");
+                if (pw.valid && pw.delta_se_valid) {
+                    ImGui::Text("%.4f", pw.delta_se);
+                    if (ImGui::IsItemHovered()) {
+                        if (pw.delta_se > 1e-12) {
+                            ImGui::SetTooltip("Delta = %+.4f +/- %.4f BC\n|Delta|/SE = %.1f sigma",
+                                              pw.delta, pw.delta_se, std::fabs(pw.delta) / pw.delta_se);
+                        } else {
+                            ImGui::SetTooltip("Delta = %+.4f +/- %.4f BC", pw.delta, pw.delta_se);
+                        }
+                    }
+                } else {
+                    ImGui::TextDisabled("--");
+                }
                 ImGui::TableNextColumn();
                 if (pw.ratio_valid) ImGui::Text("%.4f", pw.ratio); else ImGui::TextDisabled("--");
                 ImGui::TableNextColumn();
