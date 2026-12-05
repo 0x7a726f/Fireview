@@ -52,6 +52,7 @@ ID3D11RenderTargetView*  g_mainRenderTargetView = nullptr;
 bool                     g_swapChainOccluded = false;
 UINT                     g_resizeWidth = 0;
 UINT                     g_resizeHeight = 0;
+bool                     g_imgui_dx11_initialized = false;
 
 // App state for Win32 WndProc handlers
 itk::MasterboardApp*     g_app = nullptr;
@@ -486,12 +487,18 @@ ImFont* rebuild_fonts(float dpi_scale) {
 
 bool recreate_dx11_device(HWND hwnd, itk::MasterboardApp& app) {
     g_gpuEngine.shutdown();
-    ImGui_ImplDX11_Shutdown();
+    if (g_imgui_dx11_initialized) {
+        ImGui_ImplDX11_Shutdown();
+        g_imgui_dx11_initialized = false;
+    }
     CleanupDeviceD3D();
     if (!CreateDeviceD3D(hwnd)) {
         return false;
     }
-    ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
+    g_imgui_dx11_initialized = ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
+    if (!g_imgui_dx11_initialized) {
+        return false;
+    }
     g_gpuEngine.init(g_pd3dDevice, g_pd3dDeviceContext);
     app.on_graphics_reset();
     return true;
@@ -527,7 +534,7 @@ int main(int argc, char** argv) {
     HWND hwnd = CreateWindowExW(
         WS_EX_ACCEPTFILES,
         wc.lpszClassName,
-        L"Fireview v1.5.1 - ATLAS ITkPixV2 Calibration Viewer",
+        L"Fireview v1.5.2 - ATLAS ITkPixV2 Calibration Viewer",
         WS_OVERLAPPEDWINDOW,
         pos_x, pos_y, win_w, win_h,
         nullptr, nullptr, wc.hInstance, nullptr);
@@ -559,7 +566,7 @@ int main(int argc, char** argv) {
     ImFont* mono_font = rebuild_fonts(dpi_scale);
 
     ImGui_ImplWin32_Init(hwnd);
-    ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
+    g_imgui_dx11_initialized = ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
 
     const bool gpu_ready = g_gpuEngine.init(g_pd3dDevice, g_pd3dDeviceContext);
 
@@ -727,7 +734,10 @@ int main(int argc, char** argv) {
     // Reverse-order clean shutdown
     g_app = nullptr;
     g_gpuEngine.shutdown();
-    ImGui_ImplDX11_Shutdown();
+    if (g_imgui_dx11_initialized) {
+        ImGui_ImplDX11_Shutdown();
+        g_imgui_dx11_initialized = false;
+    }
     ImGui_ImplWin32_Shutdown();
     ImPlot::DestroyContext();
     ImGui::DestroyContext();

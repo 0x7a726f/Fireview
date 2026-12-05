@@ -1836,8 +1836,8 @@ void MasterboardApp::render_left_chip_panel(float panel_width, float panel_heigh
     float canvas_total_h = (std::max)(200.0f * dpi_scale_, avail.y - regions_strip_h - 4.0f * dpi_scale_);
 
     const float margin_left   = 50.0f * dpi_scale_;
-    const float margin_bottom = 36.0f * dpi_scale_;
-    const float margin_top    = 14.0f * dpi_scale_;
+    const float margin_bottom = 38.0f * dpi_scale_;
+    const float margin_top    = 18.0f * dpi_scale_;
     const float margin_right  = 72.0f * dpi_scale_;
 
     float plot_avail_w = (std::max)(100.0f * dpi_scale_, canvas_total_w - margin_left - margin_right);
@@ -1928,28 +1928,28 @@ void MasterboardApp::render_left_chip_panel(float panel_width, float panel_heigh
 
         if (lay.box_br.x >= p0.x && lay.box_tl.x <= p1.x &&
             lay.box_br.y >= p0.y && lay.box_tl.y <= p1.y &&
-            (lay.box_br.x - lay.box_tl.x) > 16.0f &&
-            (lay.box_br.y - lay.box_tl.y) > 14.0f) {
+            (lay.box_br.x - lay.box_tl.x) > 16.0f * dpi_scale_ &&
+            (lay.box_br.y - lay.box_tl.y) > 14.0f * dpi_scale_) {
             ImVec2 tsz = ImGui::CalcTextSize(reg.name.c_str());
-            float tag_h = (std::max)(tsz.y + 4.0f, 17.0f);
-            float xbtn_w = 15.0f;
-            float tag_w = 6.0f + tsz.x + 6.0f + xbtn_w + 3.0f;
+            float tag_h = (std::max)(tsz.y + 4.0f * dpi_scale_, 17.0f * dpi_scale_);
+            float xbtn_w = 15.0f * dpi_scale_;
+            float tag_w = (6.0f + 6.0f + 3.0f) * dpi_scale_ + tsz.x + xbtn_w;
 
-            float tx = (std::max)(p0.x + 3.0f, lay.box_tl.x + 3.0f);
-            float ty = (std::max)(p0.y + 3.0f, lay.box_tl.y + 3.0f);
-            if (tx + tag_w > p1.x - 3.0f) {
-                tx = (std::max)(p0.x + 3.0f, p1.x - 3.0f - tag_w);
+            float tx = (std::max)(p0.x + 3.0f * dpi_scale_, lay.box_tl.x + 3.0f * dpi_scale_);
+            float ty = (std::max)(p0.y + 3.0f * dpi_scale_, lay.box_tl.y + 3.0f * dpi_scale_);
+            if (tx + tag_w > p1.x - 3.0f * dpi_scale_) {
+                tx = (std::max)(p0.x + 3.0f * dpi_scale_, p1.x - 3.0f * dpi_scale_ - tag_w);
             }
-            if (ty + tag_h > p1.y - 3.0f) {
-                ty = (std::max)(p0.y + 3.0f, p1.y - 3.0f - tag_h);
+            if (ty + tag_h > p1.y - 3.0f * dpi_scale_) {
+                ty = (std::max)(p0.y + 3.0f * dpi_scale_, p1.y - 3.0f * dpi_scale_ - tag_h);
             }
 
             lay.has_tag  = true;
             lay.tag_tl   = ImVec2(tx, ty);
             lay.tag_br   = ImVec2(tx + tag_w, ty + tag_h);
-            lay.text_pos = ImVec2(tx + 6.0f, ty + (tag_h - tsz.y) * 0.5f);
-            lay.xbtn_tl  = ImVec2(lay.tag_br.x - xbtn_w - 2.0f, ty + 2.0f);
-            lay.xbtn_br  = ImVec2(lay.tag_br.x - 2.0f, lay.tag_br.y - 2.0f);
+            lay.text_pos = ImVec2(tx + 6.0f * dpi_scale_, ty + (tag_h - tsz.y) * 0.5f);
+            lay.xbtn_tl  = ImVec2(lay.tag_br.x - xbtn_w - 2.0f * dpi_scale_, ty + 2.0f * dpi_scale_);
+            lay.xbtn_br  = ImVec2(lay.tag_br.x - 2.0f * dpi_scale_, lay.tag_br.y - 2.0f * dpi_scale_);
         }
         tag_layouts.push_back(lay);
     }
@@ -2398,23 +2398,25 @@ void MasterboardApp::render_left_chip_panel(float panel_width, float panel_heigh
     ImU32 text_col   = dark_mode_ ? IM_COL32(200, 200, 200, 255) : IM_COL32(36, 36, 36, 255);
     dl->AddRect(p0, p1, border_col, 0.0f, 0, 1.0f);
 
+    const float tick_len = 4.0f * dpi_scale_;
+    const float line_h = ImGui::GetTextLineHeight();
     const int n_ticks = 5;
     for (int i = 0; i <= n_ticks; ++i) {
         double t = static_cast<double>(i) / n_ticks;
         double xv = view_x0_ + t * (view_x1_ - view_x0_);
         float sx = p0.x + static_cast<float>(t) * plot_w;
-        dl->AddLine(ImVec2(sx, p1.y), ImVec2(sx, p1.y + 4.0f), border_col, 1.0f);
+        dl->AddLine(ImVec2(sx, p1.y), ImVec2(sx, p1.y + tick_len), border_col, 1.0f);
         char lbl[24];
         std::snprintf(lbl, sizeof(lbl), "%.0f", xv);
         ImVec2 sz = ImGui::CalcTextSize(lbl);
-        dl->AddText(ImVec2(sx - sz.x * 0.5f, p1.y + 5.0f), text_col, lbl);
+        dl->AddText(ImVec2(sx - sz.x * 0.5f, p1.y + 5.0f * dpi_scale_), text_col, lbl);
 
         double yv = view_y0_ + t * (view_y1_ - view_y0_);
         float sy = p1.y - static_cast<float>(t) * plot_h;
-        dl->AddLine(ImVec2(p0.x - 4.0f, sy), ImVec2(p0.x, sy), border_col, 1.0f);
+        dl->AddLine(ImVec2(p0.x - tick_len, sy), ImVec2(p0.x, sy), border_col, 1.0f);
         std::snprintf(lbl, sizeof(lbl), "%.0f", yv);
         sz = ImGui::CalcTextSize(lbl);
-        dl->AddText(ImVec2(p0.x - sz.x - 6.0f, sy - sz.y * 0.5f), text_col, lbl);
+        dl->AddText(ImVec2(p0.x - sz.x - 6.0f * dpi_scale_, sy - sz.y * 0.5f), text_col, lbl);
     }
 
     char x_axis_lbl[48];
@@ -2425,12 +2427,13 @@ void MasterboardApp::render_left_chip_panel(float panel_width, float panel_heigh
     }
     const char* y_axis_lbl = swap_axes_ ? "Row" : "Col";
     ImVec2 xsz = ImGui::CalcTextSize(x_axis_lbl);
-    dl->AddText(ImVec2(p0.x + (plot_w - xsz.x) * 0.5f, p1.y + 20.0f), text_col, x_axis_lbl);
-    dl->AddText(ImVec2(block_origin.x + 4.0f, p0.y - 2.0f), text_col, y_axis_lbl);
+    dl->AddText(ImVec2(p0.x + (plot_w - xsz.x) * 0.5f, p1.y + 5.0f * dpi_scale_ + line_h + 2.0f * dpi_scale_),
+                text_col, x_axis_lbl);
+    dl->AddText(ImVec2(block_origin.x + 4.0f * dpi_scale_, p0.y - 2.0f * dpi_scale_), text_col, y_axis_lbl);
 
     // ---- Vertical Colorbar / Dead Legend ----
-    float cb_x0 = p1.x + 10.0f;
-    float cb_x1 = cb_x0 + 14.0f;
+    float cb_x0 = p1.x + 10.0f * dpi_scale_;
+    float cb_x1 = cb_x0 + 14.0f * dpi_scale_;
     if (map_layer_ != MapLayer::DeadPixels) {
         const ColormapLUT& lut = get_colormap_lut(colormap_);
         const int segs = 64;
@@ -2451,29 +2454,34 @@ void MasterboardApp::render_left_chip_panel(float panel_width, float panel_heigh
             std::snprintf(lb_max, sizeof(lb_max), "%.1f", tex_vmax_);
             std::snprintf(lb_mid, sizeof(lb_mid), "%.1f", 0.5f * (tex_vmin_ + tex_vmax_));
             std::snprintf(lb_min, sizeof(lb_min), "%.1f", tex_vmin_);
-            dl->AddText(ImVec2(cb_x0 - 2.0f, p0.y - 15.0f), text_col, "ToT");
+            dl->AddText(ImVec2(cb_x0 - 2.0f * dpi_scale_, p0.y - line_h - 2.0f * dpi_scale_), text_col, "ToT");
         } else {
             std::snprintf(lb_max, sizeof(lb_max), "%s", format_charge_short(tex_vmax_).c_str());
             std::snprintf(lb_mid, sizeof(lb_mid), "%s", format_charge_short(0.5f * (tex_vmin_ + tex_vmax_)).c_str());
             std::snprintf(lb_min, sizeof(lb_min), "%s", format_charge_short(tex_vmin_).c_str());
-            dl->AddText(ImVec2(cb_x0 - 4.0f, p0.y - 15.0f), text_col, "Q_on");
+            dl->AddText(ImVec2(cb_x0 - 4.0f * dpi_scale_, p0.y - line_h - 2.0f * dpi_scale_), text_col, "Q_on");
         }
-        dl->AddText(ImVec2(cb_x1 + 4.0f, p0.y - 2.0f), text_col, lb_max);
-        dl->AddText(ImVec2(cb_x1 + 4.0f, 0.5f * (p0.y + p1.y) - 7.0f), text_col, lb_mid);
-        dl->AddText(ImVec2(cb_x1 + 4.0f, p1.y - 13.0f), text_col, lb_min);
+        dl->AddText(ImVec2(cb_x1 + 4.0f * dpi_scale_, p0.y - 2.0f * dpi_scale_), text_col, lb_max);
+        dl->AddText(ImVec2(cb_x1 + 4.0f * dpi_scale_, 0.5f * (p0.y + p1.y) - 0.5f * line_h), text_col, lb_mid);
+        dl->AddText(ImVec2(cb_x1 + 4.0f * dpi_scale_, p1.y - line_h + 1.0f * dpi_scale_), text_col, lb_min);
     } else {
-        dl->AddRectFilled(ImVec2(cb_x0, p0.y + 4.0f), ImVec2(cb_x1, p0.y + 18.0f), IM_COL32(217, 43, 43, 255));
-        dl->AddRect(ImVec2(cb_x0, p0.y + 4.0f), ImVec2(cb_x1, p0.y + 18.0f), IM_COL32(18, 18, 20, 235));
-        dl->AddText(ImVec2(cb_x1 + 4.0f, p0.y + 3.0f), text_col, "Dead");
+        const float sq_sz = 14.0f * dpi_scale_;
+        dl->AddRectFilled(ImVec2(cb_x0, p0.y + 4.0f * dpi_scale_),
+                          ImVec2(cb_x1, p0.y + 4.0f * dpi_scale_ + sq_sz), IM_COL32(217, 43, 43, 255));
+        dl->AddRect(ImVec2(cb_x0, p0.y + 4.0f * dpi_scale_),
+                    ImVec2(cb_x1, p0.y + 4.0f * dpi_scale_ + sq_sz), IM_COL32(18, 18, 20, 235));
+        dl->AddText(ImVec2(cb_x1 + 4.0f * dpi_scale_, p0.y + 3.0f * dpi_scale_), text_col, "Dead");
 
         ImU32 alive_c = dark_mode_ ? IM_COL32(26, 27, 30, 255) : IM_COL32(244, 245, 247, 255);
-        dl->AddRectFilled(ImVec2(cb_x0, p0.y + 24.0f), ImVec2(cb_x1, p0.y + 38.0f), alive_c);
-        dl->AddRect(ImVec2(cb_x0, p0.y + 24.0f), ImVec2(cb_x1, p0.y + 38.0f), border_col);
-        dl->AddText(ImVec2(cb_x1 + 4.0f, p0.y + 23.0f), text_col, "Alive");
+        dl->AddRectFilled(ImVec2(cb_x0, p0.y + 24.0f * dpi_scale_),
+                          ImVec2(cb_x1, p0.y + 24.0f * dpi_scale_ + sq_sz), alive_c);
+        dl->AddRect(ImVec2(cb_x0, p0.y + 24.0f * dpi_scale_),
+                    ImVec2(cb_x1, p0.y + 24.0f * dpi_scale_ + sq_sz), border_col);
+        dl->AddText(ImVec2(cb_x1 + 4.0f * dpi_scale_, p0.y + 23.0f * dpi_scale_), text_col, "Alive");
 
         char nbuf[32];
         std::snprintf(nbuf, sizeof(nbuf), "N=%d", info.total_dead_pixels);
-        dl->AddText(ImVec2(cb_x0, p0.y + 48.0f), text_col, nbuf);
+        dl->AddText(ImVec2(cb_x0, p0.y + 46.0f * dpi_scale_), text_col, nbuf);
     }
 
     // ---- Compact Active Regions Strip Directly Below the 2D Map ----
@@ -2501,7 +2509,7 @@ void MasterboardApp::render_left_chip_panel(float panel_width, float panel_heigh
             ImGui::PushStyleColor(ImGuiCol_Button, sw_col);
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, to_imvec4(reg.color, 0.85f));
             ImGui::PushStyleColor(ImGuiCol_ButtonActive, sw_col);
-            if (ImGui::Button("##sw", ImVec2(12.0f, 18.0f))) {
+            if (ImGui::Button("##sw", ImVec2(12.0f * dpi_scale_, 18.0f * dpi_scale_))) {
                 reg.visible = !reg.visible;
                 mark_regions_dirty();
             }
@@ -2738,8 +2746,9 @@ void MasterboardApp::render_tab_regions_compare() {
     if (ImGui::SmallButton("Top / Bottom Halves")) apply_preset_tb_halves();
     ImGui::SameLine(0.0f, 4.0f);
     if (ImGui::SmallButton("Quadrants (2x2)")) apply_preset_quadrants();
-    const float custom_roi_row_w = (120.0f + 78.0f + 12.0f) * dpi_scale_;
-    if (ImGui::GetContentRegionAvail().x >= custom_roi_row_w) {
+    const float custom_roi_row_w = (120.0f + 78.0f + 16.0f) * dpi_scale_;
+    const float remain_x = (ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x) - ImGui::GetItemRectMax().x;
+    if (remain_x >= custom_roi_row_w) {
         ImGui::SameLine(0.0f, 8.0f * dpi_scale_);
     }
     if (ImGui::SmallButton("+ Custom ROI...")) {
@@ -3510,9 +3519,15 @@ void MasterboardApp::render_tab_pixel_inspector() {
         zoom_to_pixel(pin_col_input_, pin_row_input_, 20.0);
     }
 
-    ImGui::SameLine();
-    ImGui::TextDisabled("|");
-    ImGui::SameLine();
+    const float id_group_w = 240.0f * dpi_scale_;
+    const float insp_remain_x = (ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x) - ImGui::GetItemRectMax().x;
+    if (insp_remain_x >= id_group_w) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("|");
+        ImGui::SameLine();
+    } else {
+        ImGui::AlignTextToFramePadding();
+    }
     ImGui::TextDisabled("ID");
     ImGui::SameLine(0.0f, 3.0f);
     push_mono_font();
@@ -4544,8 +4559,8 @@ void MasterboardApp::render_tab_publication_export() {
             case PubDiagramId::MeanToTvsCharge:
             case PubDiagramId::RegionToTDist:
                 if (n_vis_regions == 0) {
-                    hint = "[requires 1+ visible region]";
-                    hard_req = true;
+                    hint = "[uses Whole Chip when 0 ROIs]";
+                    hard_req = false;
                 }
                 break;
             case PubDiagramId::DeltaToTvsCharge:

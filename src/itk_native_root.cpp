@@ -284,7 +284,7 @@ bool decode_vector_branch_baskets(const uint8_t* file_data,
             const size_t entry_end = (has_offset_table && e + 1 < b.nevbuf)
                 ? static_cast<size_t>(entry_starts[e + 1])
                 : data_end;
-            if (cur + 6 > data_end || entry_end > data_end || entry_end < cur) {
+            if (entry_end > data_end || entry_end < cur || cur + 6 > entry_end) {
                 per_errs[bi] = "Unexpected end of TBasket while decoding std::vector entry.";
                 return;
             }

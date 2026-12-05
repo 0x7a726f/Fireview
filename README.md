@@ -38,10 +38,10 @@ build\Fireview.exe
 ### Windows release package
 
 ```bat
-package_release.bat v1.5.1
+package_release.bat v1.5.2
 ```
 
-This creates `dist\Fireview_v1.5.1_win64.zip` (v1.5.1 fixes incremental charge-scrubbing overlap SE parity, ROOT macro `pixID`/empty-experiment/`c01`/`c02` parity, Figure 08 legend deduplication, overflow boundary labels, HiDPI scaling across tables and plots, and narrow-split text wrapping).
+This creates `dist\Fireview_v1.5.2_win64.zip` (v1.5.2 hardens the native `.root` basket parser and DX11 device-loss shutdown, preserves full double precision and `[0, 16)` bin-boundary snap in generated ROOT macros, and scales all 2D canvas labels and wrap checks for HiDPI displays).
 
 ### CMake (Windows Win32 / DirectX 11)
 
