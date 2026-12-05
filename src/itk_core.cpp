@@ -557,7 +557,7 @@ std::string escape_for_root_macro_arg(const std::string& s) {
             out.push_back('/');
         } else if (c == '"') {
             out += "\\\"";
-        } else {
+        } else if (c != '\r' && c != '\n') {
             out.push_back(c);
         }
     }
@@ -618,6 +618,10 @@ bool extract_root_in_process(const std::string& root_path, const std::string& ou
         err_msg = "TTree 'CalibrationTree' not found in " + root_path;
         return false;
     }
+    if (!tree->GetBranch("charges") || !tree->GetBranch("tots")) {
+        err_msg = "CalibrationTree missing required 'charges' or 'tots' branch in " + root_path;
+        return false;
+    }
 
     const bool has_pix_id = (tree->GetBranch("pixID") != nullptr);
     const uint32_t n_cols = ITK_DEFAULT_COLS;
@@ -661,6 +665,10 @@ bool extract_root_in_process(const std::string& root_path, const std::string& ou
             unique_charges.push_back(kv.second);
         }
     }
+    if (unique_charges.size() > 2048u) {
+        err_msg = "Corrupt ROOT file: unique charge step count exceeds safety limit (2,048).";
+        return false;
+    }
 
     const uint32_t n_charges = static_cast<uint32_t>(unique_charges.size());
     if (min_vec_len == (std::numeric_limits<size_t>::max)()) {
@@ -672,10 +680,19 @@ bool extract_root_in_process(const std::string& root_path, const std::string& ou
     const float qnan = std::numeric_limits<float>::quiet_NaN();
     const size_t cube_elems = static_cast<size_t>(n_charges) * static_cast<size_t>(total_pixels);
 
-    std::vector<float> tot_zoh(cube_elems, 0.0f);
-    std::vector<float> tot_raw(cube_elems, qnan);
-    std::vector<float> least_charge(static_cast<size_t>(total_pixels), qnan);
-    std::vector<uint8_t> dead_mask(static_cast<size_t>(total_pixels), 1u);
+    std::vector<float> tot_zoh;
+    std::vector<float> tot_raw;
+    std::vector<float> least_charge;
+    std::vector<uint8_t> dead_mask;
+    try {
+        tot_zoh.assign(cube_elems, 0.0f);
+        tot_raw.assign(cube_elems, qnan);
+        least_charge.assign(static_cast<size_t>(total_pixels), qnan);
+        dead_mask.assign(static_cast<size_t>(total_pixels), 1u);
+    } catch (const std::bad_alloc&) {
+        err_msg = "Out of memory while allocating calibration cubes for " + root_path;
+        return false;
+    }
 
     {
         TTreeReader reader(tree);
@@ -764,7 +781,11 @@ bool extract_root_in_process(const std::string& root_path, const std::string& ou
     hdr.total_dead_pixels = total_dead;
     hdr.reserved = 0u;
 
-    const std::string tmp_path = out_path + ".tmp";
+#ifdef _WIN32
+    const std::string tmp_path = out_path + ".tmp." + std::to_string(static_cast<unsigned long>(GetCurrentProcessId()));
+#else
+    const std::string tmp_path = out_path + ".tmp." + std::to_string(static_cast<long>(::getpid()));
+#endif
 #ifdef _WIN32
     std::ofstream ofs(std::filesystem::path(utf8_to_wide_path(tmp_path)), std::ios::binary | std::ios::trunc);
 #else
@@ -1212,7 +1233,7 @@ bool ITKDataset::mmap_itkbin(const std::string& bin_path, std::string& err_msg) 
     const double* new_charges = reinterpret_cast<const double*>(
         static_cast<const uint8_t*>(view) + itk_offset_charges());
     for (uint32_t k = 0; k < hdr->n_charges; ++k) {
-        if (!std::isfinite(new_charges[k])) {
+        if (!std::isfinite(new_charges[k]) || std::fabs(new_charges[k]) > 1.0e12) {
             UnmapViewOfFile(view);
             CloseHandle(hMap);
             CloseHandle(hFile);
@@ -1262,7 +1283,7 @@ bool ITKDataset::mmap_itkbin(const std::string& bin_path, std::string& err_msg) 
     const double* new_charges = reinterpret_cast<const double*>(
         static_cast<const uint8_t*>(view) + itk_offset_charges());
     for (uint32_t k = 0; k < hdr->n_charges; ++k) {
-        if (!std::isfinite(new_charges[k])) {
+        if (!std::isfinite(new_charges[k]) || std::fabs(new_charges[k]) > 1.0e12) {
             ::munmap(view, static_cast<size_t>(fsize));
             ::close(fd);
             err_msg = "Corrupt .itkbin file contains non-finite charge value: " + bin_path;

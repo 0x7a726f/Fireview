@@ -74,6 +74,9 @@ struct PubExportConfig {
     bool overlay_dead_on_tot = false;                // Overlay always-dead markers on 2D ToT map
     bool show_dead_labels = true;                    // Draw (col,row) labels on Always-Dead map when N <= 40
     bool show_sigma_bars = true;                     // Show +/-1 sigma (RMS) spread bars on Mean ToT vs Charge
+    bool show_delta_se_bars = true;                  // Show +/-1 Stat. SE error bars on Delta <ToT> vs Charge
+    bool overlay_regions_profiles = true;            // Overlay visible ROIs on 1D Row/Column profiles
+    bool show_raw_markers = true;                    // Overlay stored raw TTree markers on Pixel traces
     bool hist_as_density = true;                     // Probability density vs raw counts on histograms
     bool multicharge_split_panels = true;            // Split Multi-Charge ToT into stacked mini-panels with identical X/Y axes
     bool show_col250_guide = false;                  // Dashed vertical reference column guide on 1D Column profile (default OFF)

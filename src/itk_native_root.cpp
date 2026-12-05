@@ -15,6 +15,7 @@
 #include "miniz.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -28,7 +29,11 @@
 #include <new>
 #include <sstream>
 #include <string>
+#include <unordered_set>
 #include <vector>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 namespace itk {
 
@@ -134,23 +139,44 @@ void dedup_and_sort_baskets(std::vector<BasketDesc>& vec) {
 
 constexpr size_t kMaxDecompressedBasketBytes = 256u * 1024u * 1024u;
 constexpr size_t kMaxTotalBranchEntries = 4000000u;
+constexpr uint64_t kMaxCumulativeDecompressedBytes = 512ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kMaxTotalBranchElements = 64ULL * 1024ULL * 1024ULL;
+constexpr size_t kMaxUniqueCharges = 2048u;
 
 bool decompress_root_payload(const uint8_t* src,
                              size_t src_len,
                              size_t expected_objlen,
                              std::vector<uint8_t>& out,
-                             std::string& err_msg) {
+                             std::string& err_msg,
+                             std::atomic<uint64_t>* cum_decomp = nullptr,
+                             uint64_t max_cum_decomp = kMaxCumulativeDecompressedBytes) {
     out.clear();
     if (expected_objlen > kMaxDecompressedBasketBytes) {
         err_msg = "Corrupt ROOT TBasket: decompressed size exceeds safety limit (256 MiB).";
         return false;
     }
+    auto charge_budget = [&](uint64_t bytes) -> bool {
+        if (cum_decomp != nullptr && bytes > 0ULL) {
+            if (cum_decomp->fetch_add(bytes, std::memory_order_acq_rel) + bytes > max_cum_decomp) {
+                err_msg = "Corrupt ROOT TBasket: cumulative decompressed size exceeds safety limit (512 MiB).";
+                return false;
+            }
+        }
+        return true;
+    };
     if (src_len == expected_objlen) {
+        if (!charge_budget(static_cast<uint64_t>(src_len))) {
+            return false;
+        }
         out.assign(src, src + src_len);
         return true;
     }
 
+    if (!charge_budget(static_cast<uint64_t>(expected_objlen))) {
+        return false;
+    }
     out.resize(expected_objlen);
+    size_t budgeted = expected_objlen;
     size_t in_pos = 0;
     size_t out_pos = 0;
 
@@ -178,8 +204,13 @@ bool decompress_root_payload(const uint8_t* src,
             err_msg = "Corrupt ROOT TBasket: expanded chunk exceeds safety limit (256 MiB).";
             return false;
         }
-        if (out_pos + chunk_dst > expected_objlen) {
-            out.resize(out_pos + chunk_dst);
+        if (out_pos + chunk_dst > budgeted) {
+            const size_t new_size = out_pos + chunk_dst;
+            if (!charge_budget(static_cast<uint64_t>(new_size - budgeted))) {
+                return false;
+            }
+            out.resize(new_size);
+            budgeted = new_size;
         }
 
         if ((a0 == 'Z' && a1 == 'L') || (a0 == 'C' && a1 == 'S')) {
@@ -232,19 +263,26 @@ bool decode_vector_branch_baskets(const uint8_t* file_data,
     std::vector<std::vector<double>> per_vals(n_baskets);
     std::vector<std::string> per_errs(n_baskets);
     std::vector<uint8_t> per_ok(n_baskets, 0u);
+    std::atomic<uint64_t> cum_decomp{0};
+    std::atomic<uint64_t> cum_elems{0};
+    std::atomic<bool> abort_flag{false};
 
     // Parallel ZLIB decompression and big-endian std::vector decoding across all CPU cores
     ThreadPool::instance().parallel_for(0u, n_baskets, [&](size_t bi) {
+        if (abort_flag.load(std::memory_order_acquire)) return;
         const BasketDesc& b = baskets[bi];
         if (b.file_offset + b.nbytes > file_size || b.keylen > b.nbytes) {
             per_errs[bi] = "TBasket byte range out of file bounds.";
+            abort_flag.store(true, std::memory_order_release);
             return;
         }
 
         std::vector<uint8_t> raw;
         const uint8_t* payload = file_data + b.file_offset + b.keylen;
         const size_t payload_len = static_cast<size_t>(b.nbytes - b.keylen);
-        if (!decompress_root_payload(payload, payload_len, b.objlen, raw, per_errs[bi])) {
+        if (!decompress_root_payload(payload, payload_len, b.objlen, raw, per_errs[bi],
+                                     &cum_decomp, kMaxCumulativeDecompressedBytes)) {
+            abort_flag.store(true, std::memory_order_release);
             return;
         }
 
@@ -286,6 +324,7 @@ bool decode_vector_branch_baskets(const uint8_t* file_data,
                 : data_end;
             if (entry_end > data_end || entry_end < cur || cur + 6 > entry_end) {
                 per_errs[bi] = "Unexpected end of TBasket while decoding std::vector entry.";
+                abort_flag.store(true, std::memory_order_release);
                 return;
             }
 
@@ -298,6 +337,7 @@ bool decode_vector_branch_baskets(const uint8_t* file_data,
                 cur += 4;
                 if (cur + 6 > entry_end) {
                     per_errs[bi] = "Truncated std::vector header after byte count.";
+                    abort_flag.store(true, std::memory_order_release);
                     return;
                 }
                 cur += 2;
@@ -338,6 +378,12 @@ bool decode_vector_branch_baskets(const uint8_t* file_data,
             const size_t elem_size = is_float32 ? 4u : 8u;
             if (static_cast<uint64_t>(count) * elem_size > static_cast<uint64_t>(entry_end - cur)) {
                 per_errs[bi] = "std::vector element count exceeds TBasket entry bounds.";
+                abort_flag.store(true, std::memory_order_release);
+                return;
+            }
+            if (cum_elems.fetch_add(static_cast<uint64_t>(count), std::memory_order_acq_rel) + static_cast<uint64_t>(count) > kMaxTotalBranchElements) {
+                per_errs[bi] = "Corrupt ROOT TBasket: total branch elements exceed safety limit (64M).";
+                abort_flag.store(true, std::memory_order_release);
                 return;
             }
 
@@ -360,7 +406,14 @@ bool decode_vector_branch_baskets(const uint8_t* file_data,
     size_t total_vals = 0;
     for (size_t bi = 0; bi < n_baskets; ++bi) {
         if (!per_ok[bi]) {
-            err_msg = per_errs[bi].empty() ? "Failed to decode TBasket." : per_errs[bi];
+            err_msg.clear();
+            for (size_t k = 0; k < n_baskets; ++k) {
+                if (!per_errs[k].empty()) {
+                    err_msg = per_errs[k];
+                    break;
+                }
+            }
+            if (err_msg.empty()) err_msg = "Failed to decode TBasket.";
             return false;
         }
         if (per_vals[bi].size() > static_cast<size_t>((std::numeric_limits<uint32_t>::max)()) - total_vals) {
@@ -415,17 +468,23 @@ bool decode_int32_branch_baskets(const uint8_t* file_data,
     const size_t n_baskets = baskets.size();
     std::vector<std::string> per_errs(n_baskets);
     std::vector<uint8_t> per_ok(n_baskets, 0u);
+    std::atomic<uint64_t> cum_decomp{0};
+    std::atomic<bool> abort_flag{false};
 
     ThreadPool::instance().parallel_for(0u, n_baskets, [&](size_t bi) {
+        if (abort_flag.load(std::memory_order_acquire)) return;
         const BasketDesc& b = baskets[bi];
         if (b.file_offset + b.nbytes > file_size || b.keylen > b.nbytes) {
             per_errs[bi] = "pixID TBasket byte range out of file bounds.";
+            abort_flag.store(true, std::memory_order_release);
             return;
         }
         std::vector<uint8_t> raw;
         const uint8_t* payload = file_data + b.file_offset + b.keylen;
         const size_t payload_len = static_cast<size_t>(b.nbytes - b.keylen);
-        if (!decompress_root_payload(payload, payload_len, b.objlen, raw, per_errs[bi])) {
+        if (!decompress_root_payload(payload, payload_len, b.objlen, raw, per_errs[bi],
+                                     &cum_decomp, kMaxCumulativeDecompressedBytes)) {
+            abort_flag.store(true, std::memory_order_release);
             return;
         }
         const size_t data_end = (b.last >= b.keylen)
@@ -447,6 +506,7 @@ bool decode_int32_branch_baskets(const uint8_t* file_data,
             }
         } else {
             per_errs[bi] = "Unexpected pixID TBasket payload size (expected Int_t or Long64_t array).";
+            abort_flag.store(true, std::memory_order_release);
             return;
         }
         per_ok[bi] = 1u;
@@ -454,7 +514,14 @@ bool decode_int32_branch_baskets(const uint8_t* file_data,
 
     for (size_t bi = 0; bi < n_baskets; ++bi) {
         if (!per_ok[bi]) {
-            err_msg = per_errs[bi].empty() ? "Failed to decode pixID TBasket." : per_errs[bi];
+            err_msg.clear();
+            for (size_t k = 0; k < n_baskets; ++k) {
+                if (!per_errs[k].empty()) {
+                    err_msg = per_errs[k];
+                    break;
+                }
+            }
+            if (err_msg.empty()) err_msg = "Failed to decode pixID TBasket.";
             return false;
         }
     }
@@ -699,8 +766,10 @@ bool extract_root_builtin(const std::string& root_path,
     std::vector<std::vector<std::pair<int64_t, double>>> chunk_qs(actual_chunks);
     std::vector<size_t> chunk_min_len(actual_chunks, (std::numeric_limits<size_t>::max)());
     std::vector<size_t> chunk_max_len(actual_chunks, 0u);
+    std::atomic<bool> too_many_charges{false};
 
     ThreadPool::instance().parallel_for(0u, actual_chunks, [&](size_t ci) {
+        if (too_many_charges.load(std::memory_order_acquire)) return;
         const size_t e_begin = (n_entries * ci) / actual_chunks;
         const size_t e_end   = (n_entries * (ci + 1u)) / actual_chunks;
         auto& lq = chunk_qs[ci];
@@ -708,7 +777,9 @@ bool extract_root_builtin(const std::string& root_path,
         size_t lmin = (std::numeric_limits<size_t>::max)();
         size_t lmax = 0u;
 
+        std::unordered_set<int64_t> seen_keys;
         for (size_t e = e_begin; e < e_end; ++e) {
+            if (too_many_charges.load(std::memory_order_acquire)) return;
             const uint32_t q0 = q_offs[e];
             const uint32_t q1 = q_offs[e + 1];
             const size_t len = static_cast<size_t>(q1 - q0);
@@ -720,20 +791,24 @@ bool extract_root_builtin(const std::string& root_path,
                 const double q = q_vals[q0 + i];
                 if (!std::isfinite(q) || std::fabs(q) > 1.0e12) continue;
                 const int64_t key = quantize_charge_key(q);
-                // O(1) fast path: pixel charge grids repeat identically across pixels
                 if (i < lq.size() && lq[i].first == key) continue;
-                bool found = false;
-                for (const auto& kv : lq) {
-                    if (kv.first == key) { found = true; break; }
-                }
-                if (!found) {
+                if (seen_keys.insert(key).second) {
                     lq.emplace_back(key, q);
+                    if (lq.size() > kMaxUniqueCharges) {
+                        too_many_charges.store(true, std::memory_order_release);
+                        return;
+                    }
                 }
             }
         }
         chunk_min_len[ci] = lmin;
         chunk_max_len[ci] = lmax;
     }, 1u);
+
+    if (too_many_charges.load(std::memory_order_acquire)) {
+        err_msg = "Corrupt ROOT file: unique charge step count exceeds safety limit (2,048).";
+        return false;
+    }
 
     std::map<int64_t, double> q_map;
     size_t min_vec_len = (std::numeric_limits<size_t>::max)();
@@ -769,8 +844,8 @@ bool extract_root_builtin(const std::string& root_path,
         }
         unique_charges.swap(dedup);
     }
-    if (unique_charges.size() > 100000u) {
-        err_msg = "Corrupt ROOT file: unique charge step count exceeds safety limit (100,000).";
+    if (unique_charges.size() > kMaxUniqueCharges) {
+        err_msg = "Corrupt ROOT file: unique charge step count exceeds safety limit (2,048).";
         return false;
     }
 
@@ -927,7 +1002,11 @@ bool extract_root_builtin(const std::string& root_path,
     hdr.total_dead_pixels = total_dead;
     hdr.reserved = 0u;
 
-    const std::string tmp_path = out_bin_path + ".tmp";
+#ifdef _WIN32
+    const std::string tmp_path = out_bin_path + ".tmp." + std::to_string(static_cast<unsigned long>(GetCurrentProcessId()));
+#else
+    const std::string tmp_path = out_bin_path + ".tmp." + std::to_string(static_cast<long>(::getpid()));
+#endif
     {
 #ifdef _WIN32
         std::ofstream ofs(std::filesystem::path(utf8_to_wide_path(tmp_path)), std::ios::binary | std::ios::trunc);

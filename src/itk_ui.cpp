@@ -52,7 +52,12 @@ inline bool pt_in_rect(ImVec2 p, ImVec2 tl, ImVec2 br) {
 }
 
 std::string format_charge(double q) {
+    if (!std::isfinite(q)) return "N/A";
     char buf[64];
+    if (std::fabs(q) > 1.0e15) {
+        std::snprintf(buf, sizeof(buf), "%.3g e-", q);
+        return std::string(buf);
+    }
     if (std::fabs(q - std::round(q)) < 1e-3) {
         long long qi = static_cast<long long>(std::llround(q));
         std::string s = std::to_string(qi);
@@ -71,7 +76,12 @@ std::string format_charge(double q) {
 }
 
 std::string format_charge_short(double q) {
+    if (!std::isfinite(q)) return "N/A";
     char buf[32];
+    if (std::fabs(q) > 1.0e15) {
+        std::snprintf(buf, sizeof(buf), "%.2g", q);
+        return std::string(buf);
+    }
     if (q >= 1000.0) {
         double k = q / 1000.0;
         if (std::fabs(k - std::round(k)) < 0.05) {
@@ -301,6 +311,7 @@ void MasterboardApp::apply_theme(bool dark) {
     st.ItemInnerSpacing  = ImVec2(4.0f, 3.0f);
     st.ScrollbarSize     = 12.0f;
     st.GrabMinSize       = 10.0f;
+    st.FontScaleDpi      = dpi_scale_;
     if (std::fabs(dpi_scale_ - 1.0f) > 1e-3f) {
         st.ScaleAllSizes(dpi_scale_);
     }
@@ -867,7 +878,12 @@ void MasterboardApp::export_comparison_csv() {
 #endif
     if (ofs) {
         ofs.write(csv.data(), static_cast<std::streamsize>(csv.size()));
-        set_status("Saved CSV: " + basename_only(out_path), false);
+        ofs.flush();
+        if (ofs.good()) {
+            set_status("Saved CSV: " + basename_only(out_path), false);
+        } else {
+            set_status("I/O error while writing CSV: " + out_path, true);
+        }
     } else {
         set_status("Failed to write CSV: " + out_path, true);
     }
@@ -890,10 +906,15 @@ void MasterboardApp::export_dead_pixels_csv() {
         for (const auto& dp : dead) {
             ofs << dp.pix_id << "," << dp.col << "," << dp.row << "\n";
         }
-        char msg[160];
-        std::snprintf(msg, sizeof(msg), "Saved %d always-dead pixels to %s",
-                      static_cast<int>(dead.size()), basename_only(out_path).c_str());
-        set_status(msg, false);
+        ofs.flush();
+        if (ofs.good()) {
+            char msg[160];
+            std::snprintf(msg, sizeof(msg), "Saved %d always-dead pixels to %s",
+                          static_cast<int>(dead.size()), basename_only(out_path).c_str());
+            set_status(msg, false);
+        } else {
+            set_status("I/O error while writing dead pixel CSV: " + out_path, true);
+        }
     } else {
         set_status("Failed to write dead pixel CSV: " + out_path, true);
     }
@@ -1470,7 +1491,7 @@ float MasterboardApp::render_main_menu_bar() {
                 dirty_texture_ = true;
             }
             ImGui::Separator();
-            if (ImGui::MenuItem("Swap Axes (Row / Col)", nullptr, swap_axes_)) {
+            if (ImGui::MenuItem("Swap Axes (Row / Col)", nullptr, !swap_axes_)) {
                 swap_axes_ = !swap_axes_;
                 reset_map_view();
                 dirty_texture_ = true;
@@ -1568,7 +1589,7 @@ float MasterboardApp::render_main_menu_bar() {
 
 void MasterboardApp::render_toolbar() {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6.0f * dpi_scale_, 4.0f * dpi_scale_));
-    ImGui::BeginChild("##InstrumentToolbar", ImVec2(0.0f, 36.0f * dpi_scale_), ImGuiChildFlags_Borders,
+    ImGui::BeginChild("##InstrumentToolbar", ImVec2(0.0f, 42.0f * dpi_scale_), ImGuiChildFlags_Borders,
                       ImGuiWindowFlags_HorizontalScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     ImGui::PopStyleVar();
 
@@ -1756,16 +1777,21 @@ void MasterboardApp::render_left_chip_panel(float panel_width, float panel_heigh
     }
     draw_help_tooltip("Highlights permanently dead pixels (ToT = 0 across all injected charges).");
 
-    ImGui::SameLine();
-    ImGui::TextDisabled("|");
-    ImGui::SameLine();
-
     if (map_layer_ != MapLayer::DeadPixels) {
+        const float dead_chk_w = 108.0f * dpi_scale_;
+        const float rem1 = (ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x) - ImGui::GetItemRectMax().x;
+        if (rem1 >= dead_chk_w) {
+            ImGui::SameLine();
+        }
         ImGui::Checkbox("Dead Overlay", &show_dead_overlay_);
         draw_help_tooltip("Draw always-dead pixel markers on top of the current map layer.");
-        ImGui::SameLine();
     }
     if (map_layer_ == MapLayer::DeadPixels || show_dead_overlay_) {
+        const float lbl_chk_w = 70.0f * dpi_scale_;
+        const float rem2 = (ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x) - ImGui::GetItemRectMax().x;
+        if (rem2 >= lbl_chk_w) {
+            ImGui::SameLine();
+        }
         ImGui::Checkbox("Labels", &show_dead_labels_);
         draw_help_tooltip("Show (Col,Row) coordinate callouts next to always-dead pixels.");
     }
@@ -1817,20 +1843,26 @@ void MasterboardApp::render_left_chip_panel(float panel_width, float panel_heigh
     draw_help_tooltip("Swap horizontal/vertical axes. Default: X = Col [0..399], Y = Row [0..383].");
 
     if (map_layer_ == MapLayer::ToT) {
-        ImGui::SameLine(0.0f, 4.0f);
+        const float scale_btn_w = 88.0f * dpi_scale_;
+        const float rem_s = (ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x) - ImGui::GetItemRectMax().x;
+        if (rem_s >= scale_btn_w) ImGui::SameLine(0.0f, 4.0f * dpi_scale_);
         if (ImGui::SmallButton(fixed_scale_ ? "0-15 BC" : "Auto Scale")) {
             fixed_scale_ = !fixed_scale_;
             dirty_texture_ = true;
         }
     }
 
-    ImGui::SameLine(0.0f, 4.0f);
+    {
+        const float rst_btn_w = 54.0f * dpi_scale_;
+        const float rem_r = (ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x) - ImGui::GetItemRectMax().x;
+        if (rem_r >= rst_btn_w) ImGui::SameLine(0.0f, 4.0f * dpi_scale_);
+    }
     if (ImGui::SmallButton("Reset")) {
         reset_map_view();
     }
 
     // ---- Interactive GPU 2D Chip Canvas ----
-    const float regions_strip_h = 28.0f * dpi_scale_;
+    const float regions_strip_h = 40.0f * dpi_scale_;
     ImVec2 avail = ImGui::GetContentRegionAvail();
     float canvas_total_w = (std::max)(220.0f * dpi_scale_, avail.x);
     float canvas_total_h = (std::max)(200.0f * dpi_scale_, avail.y - regions_strip_h - 4.0f * dpi_scale_);
@@ -1887,12 +1919,14 @@ void MasterboardApp::render_left_chip_panel(float panel_width, float panel_heigh
     };
 
     auto clamp_view = [&]() {
+        const double min_w = (std::min)(8.0, dim_x);
+        const double min_h = (std::min)(8.0, dim_y);
         double w = view_x1_ - view_x0_;
         double h = view_y1_ - view_y0_;
         if (w > dim_x) w = dim_x;
         if (h > dim_y) h = dim_y;
-        if (w < 8.0) w = 8.0;
-        if (h < 8.0) h = 8.0;
+        if (w < min_w) w = min_w;
+        if (h < min_h) h = min_h;
         if (view_x0_ < 0.0) { view_x0_ = 0.0; view_x1_ = w; }
         if (view_x1_ > dim_x) { view_x1_ = dim_x; view_x0_ = dim_x - w; }
         if (view_y0_ < 0.0) { view_y0_ = 0.0; view_y1_ = h; }
@@ -2005,8 +2039,10 @@ void MasterboardApp::render_left_chip_panel(float panel_width, float panel_heigh
         double factor = (io.MouseWheel > 0.0f) ? 0.80 : 1.25;
         double cur_w = view_x1_ - view_x0_;
         double cur_h = view_y1_ - view_y0_;
-        double new_w = std::clamp(cur_w * factor, 8.0, dim_x);
-        double new_h = std::clamp(cur_h * factor, 8.0, dim_y);
+        const double min_w = (std::min)(8.0, dim_x);
+        const double min_h = (std::min)(8.0, dim_y);
+        double new_w = std::clamp(cur_w * factor, min_w, dim_x);
+        double new_h = std::clamp(cur_h * factor, min_h, dim_y);
         double fx = (mx - view_x0_) / cur_w;
         double fy = (my - view_y0_) / cur_h;
         view_x0_ = mx - fx * new_w;
@@ -2187,10 +2223,10 @@ void MasterboardApp::render_left_chip_panel(float panel_width, float panel_heigh
         const auto& dead = dataset_.dead_pixels();
         const int total_dead = static_cast<int>(dead.size());
         const bool sparse_dead = (total_dead <= 100);
-        const float min_half = sparse_dead ? 3.5f : 1.5f; // 7x7 px when <= 100; 3x3 px when > 100
+        const float min_half = (sparse_dead ? 3.5f : 1.5f) * dpi_scale_;
         const float cell_half = 0.5f * static_cast<float>((std::min)(px_per_x, px_per_y));
         const float half = (std::max)(min_half, cell_half);
-        const bool draw_outline = sparse_dead || (half >= 2.5f) || (total_dead <= 400);
+        const bool draw_outline = sparse_dead || (half >= 2.5f * dpi_scale_) || (total_dead <= 400);
 
         const ImU32 dead_fill   = IM_COL32(217, 43, 43, 255); // #D92B2B
         const ImU32 dead_border = IM_COL32(18, 18, 20, 235);
@@ -2219,13 +2255,13 @@ void MasterboardApp::render_left_chip_panel(float panel_width, float panel_heigh
                 char dtag[28];
                 std::snprintf(dtag, sizeof(dtag), "(%d,%d)", dp.col, dp.row);
                 ImVec2 tsz = ImGui::CalcTextSize(dtag);
-                ImVec2 tp(r1.x + 3.0f, sp.y - tsz.y * 0.5f);
-                if (tp.x + tsz.x + 4.0f > p1.x) {
-                    tp.x = r0.x - tsz.x - 5.0f;
+                ImVec2 tp(r1.x + 3.0f * dpi_scale_, sp.y - tsz.y * 0.5f);
+                if (tp.x + tsz.x + 4.0f * dpi_scale_ > p1.x) {
+                    tp.x = r0.x - tsz.x - 5.0f * dpi_scale_;
                 }
-                dl->AddRectFilled(ImVec2(tp.x - 2.0f, tp.y - 1.0f),
-                                  ImVec2(tp.x + tsz.x + 2.0f, tp.y + tsz.y + 1.0f),
-                                  lbl_bg, 2.0f);
+                dl->AddRectFilled(ImVec2(tp.x - 2.0f * dpi_scale_, tp.y - 1.0f * dpi_scale_),
+                                  ImVec2(tp.x + tsz.x + 2.0f * dpi_scale_, tp.y + tsz.y + 1.0f * dpi_scale_),
+                                  lbl_bg, 2.0f * dpi_scale_);
                 dl->AddText(tp, lbl_fg, dtag);
                 ++labels_drawn;
             }
@@ -2248,9 +2284,9 @@ void MasterboardApp::render_left_chip_panel(float panel_width, float panel_heigh
                                ? to_imu32(reg.color, 1.0f)
                                : (dark_mode_ ? IM_COL32(72, 72, 78, 230) : IM_COL32(175, 175, 180, 230));
 
-            dl->AddRectFilled(lay.tag_tl, lay.tag_br, tag_bg, 2.0f);
-            dl->AddRectFilled(lay.tag_tl, ImVec2(lay.tag_tl.x + 3.0f, lay.tag_br.y), to_imu32(reg.color, 1.0f));
-            dl->AddRect(lay.tag_tl, lay.tag_br, tag_bd, 2.0f, 0, 1.0f);
+            dl->AddRectFilled(lay.tag_tl, lay.tag_br, tag_bg, 2.0f * dpi_scale_);
+            dl->AddRectFilled(lay.tag_tl, ImVec2(lay.tag_tl.x + 3.0f * dpi_scale_, lay.tag_br.y), to_imu32(reg.color, 1.0f));
+            dl->AddRect(lay.tag_tl, lay.tag_br, tag_bd, 2.0f * dpi_scale_, 0, 1.0f);
             dl->AddText(lay.text_pos, tag_fg, reg.name.c_str());
 
             // Direct [x] remove button inside the tag
@@ -2259,12 +2295,12 @@ void MasterboardApp::render_left_chip_panel(float panel_width, float panel_heigh
                                : (dark_mode_ ? IM_COL32(48, 48, 52, 220) : IM_COL32(228, 228, 232, 220));
             ImU32 x_fg = x_hov ? IM_COL32(255, 255, 255, 255)
                                : (dark_mode_ ? IM_COL32(190, 190, 195, 255) : IM_COL32(70, 70, 75, 255));
-            dl->AddRectFilled(lay.xbtn_tl, lay.xbtn_br, x_bg, 2.0f);
+            dl->AddRectFilled(lay.xbtn_tl, lay.xbtn_br, x_bg, 2.0f * dpi_scale_);
             float xm = 0.5f * (lay.xbtn_tl.x + lay.xbtn_br.x);
             float ym = 0.5f * (lay.xbtn_tl.y + lay.xbtn_br.y);
-            float xr = 3.2f;
-            dl->AddLine(ImVec2(xm - xr, ym - xr), ImVec2(xm + xr, ym + xr), x_fg, 1.4f);
-            dl->AddLine(ImVec2(xm + xr, ym - xr), ImVec2(xm - xr, ym + xr), x_fg, 1.4f);
+            float xr = 3.2f * dpi_scale_;
+            dl->AddLine(ImVec2(xm - xr, ym - xr), ImVec2(xm + xr, ym + xr), x_fg, 1.4f * dpi_scale_);
+            dl->AddLine(ImVec2(xm + xr, ym - xr), ImVec2(xm - xr, ym + xr), x_fg, 1.4f * dpi_scale_);
         }
     }
 
@@ -2301,20 +2337,22 @@ void MasterboardApp::render_left_chip_panel(float panel_width, float panel_heigh
         double cy = swap_axes_ ? (pin.row + 0.5) : (pin.col + 0.5);
         ImVec2 sp = data_to_screen(cx, cy);
         ImU32 pcol = to_imu32(pin.color, 1.0f);
-        dl->AddLine(ImVec2(sp.x - 9.0f, sp.y), ImVec2(sp.x + 9.0f, sp.y), IM_COL32(0, 0, 0, 210), 2.8f);
-        dl->AddLine(ImVec2(sp.x, sp.y - 9.0f), ImVec2(sp.x, sp.y + 9.0f), IM_COL32(0, 0, 0, 210), 2.8f);
-        dl->AddLine(ImVec2(sp.x - 8.0f, sp.y), ImVec2(sp.x + 8.0f, sp.y), pcol, 1.6f);
-        dl->AddLine(ImVec2(sp.x, sp.y - 8.0f), ImVec2(sp.x, sp.y + 8.0f), pcol, 1.6f);
-        dl->AddCircle(sp, 5.0f, pcol, 16, 1.5f);
+        const float arm9 = 9.0f * dpi_scale_;
+        const float arm8 = 8.0f * dpi_scale_;
+        dl->AddLine(ImVec2(sp.x - arm9, sp.y), ImVec2(sp.x + arm9, sp.y), IM_COL32(0, 0, 0, 210), 2.8f * dpi_scale_);
+        dl->AddLine(ImVec2(sp.x, sp.y - arm9), ImVec2(sp.x, sp.y + arm9), IM_COL32(0, 0, 0, 210), 2.8f * dpi_scale_);
+        dl->AddLine(ImVec2(sp.x - arm8, sp.y), ImVec2(sp.x + arm8, sp.y), pcol, 1.6f * dpi_scale_);
+        dl->AddLine(ImVec2(sp.x, sp.y - arm8), ImVec2(sp.x, sp.y + arm8), pcol, 1.6f * dpi_scale_);
+        dl->AddCircle(sp, 5.0f * dpi_scale_, pcol, 16, 1.5f * dpi_scale_);
 
         char tag[32];
         std::snprintf(tag, sizeof(tag), "(%d,%d)", pin.col, pin.row);
         ImVec2 tsz = ImGui::CalcTextSize(tag);
-        ImVec2 tp(sp.x + 8.0f, sp.y - tsz.y * 0.5f);
+        ImVec2 tp(sp.x + arm8, sp.y - tsz.y * 0.5f);
         ImU32 bg = dark_mode_ ? IM_COL32(26, 26, 28, 225) : IM_COL32(252, 252, 252, 232);
-        dl->AddRectFilled(ImVec2(tp.x - 2.0f, tp.y - 1.0f),
-                          ImVec2(tp.x + tsz.x + 3.0f, tp.y + tsz.y + 1.0f),
-                          bg, 2.0f);
+        dl->AddRectFilled(ImVec2(tp.x - 2.0f * dpi_scale_, tp.y - 1.0f * dpi_scale_),
+                          ImVec2(tp.x + tsz.x + 3.0f * dpi_scale_, tp.y + tsz.y + 1.0f * dpi_scale_),
+                          bg, 2.0f * dpi_scale_);
         dl->AddText(tp, pcol, tag);
     }
 
@@ -2324,8 +2362,8 @@ void MasterboardApp::render_left_chip_panel(float panel_width, float panel_heigh
         double cy = swap_axes_ ? (highlight_row_ + 0.5) : (highlight_col_ + 0.5);
         ImVec2 sp = data_to_screen(cx, cy);
         ImU32 hcol = dark_mode_ ? IM_COL32(255, 220, 90, 240) : IM_COL32(27, 94, 158, 240);
-        dl->AddCircle(sp, 11.0f, IM_COL32(0, 0, 0, 200), 20, 3.0f);
-        dl->AddCircle(sp, 11.0f, hcol, 20, 1.8f);
+        dl->AddCircle(sp, 11.0f * dpi_scale_, IM_COL32(0, 0, 0, 200), 20, 3.0f * dpi_scale_);
+        dl->AddCircle(sp, 11.0f * dpi_scale_, hcol, 20, 1.8f * dpi_scale_);
     }
 
     // Hover pixel cursor
@@ -2485,15 +2523,15 @@ void MasterboardApp::render_left_chip_panel(float panel_width, float panel_heigh
     }
 
     // ---- Compact Active Regions Strip Directly Below the 2D Map ----
-    ImGui::SetCursorScreenPos(ImVec2(block_origin.x, block_origin.y + canvas_total_h + 2.0f));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(4.0f, 3.0f));
+    ImGui::SetCursorScreenPos(ImVec2(block_origin.x, block_origin.y + canvas_total_h + 2.0f * dpi_scale_));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(4.0f * dpi_scale_, 3.0f * dpi_scale_));
     ImGui::BeginChild("##ActiveRegionsStrip", ImVec2(0.0f, regions_strip_h), ImGuiChildFlags_Borders,
                       ImGuiWindowFlags_HorizontalScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     ImGui::PopStyleVar();
 
     ImGui::AlignTextToFramePadding();
     ImGui::TextDisabled("ROIs:");
-    ImGui::SameLine(0.0f, 4.0f);
+    ImGui::SameLine(0.0f, 4.0f * dpi_scale_);
 
     if (regions_.empty()) {
         ImGui::TextDisabled("None (drag on map to draw a box)");
@@ -2516,10 +2554,16 @@ void MasterboardApp::render_left_chip_panel(float panel_width, float panel_heigh
             ImGui::PopStyleColor(3);
             draw_help_tooltip(reg.visible ? "Click to hide region" : "Click to show region");
 
-            ImGui::SameLine(0.0f, 2.0f);
+            ImGui::SameLine(0.0f, 2.0f * dpi_scale_);
             char chip_txt[112];
-            std::snprintf(chip_txt, sizeof(chip_txt), "%s (C%d-%d, R%d-%d)##rc",
-                          reg.name.c_str(), reg.col_min, reg.col_max, reg.row_min, reg.row_max);
+            const std::string ctok = "C" + std::to_string(reg.col_min);
+            const std::string rtok = "R" + std::to_string(reg.row_min);
+            if (reg.name.find(ctok) != std::string::npos || reg.name.find(rtok) != std::string::npos) {
+                std::snprintf(chip_txt, sizeof(chip_txt), "%s##rc", reg.name.c_str());
+            } else {
+                std::snprintf(chip_txt, sizeof(chip_txt), "%s (C%d-%d, R%d-%d)##rc",
+                              reg.name.c_str(), reg.col_min, reg.col_max, reg.row_min, reg.row_max);
+            }
             if (is_sel) {
                 ImGui::PushStyleColor(ImGuiCol_Button, active_accent);
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
@@ -2603,6 +2647,7 @@ void MasterboardApp::render_status_bar() {
     } else {
         ImGui::TextDisabled("Hover map for pixel telemetry | Right-click: menu | Right-drag: pan | Wheel: zoom");
     }
+    float left_end_x = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
 
     // ---- Center: Whole-Chip Summary ----
     if (dataset_.is_loaded()) {
@@ -2619,10 +2664,11 @@ void MasterboardApp::render_status_bar() {
                           cs.hit_eff_pct, info.total_dead_pixels);
         }
         float mid_w = ImGui::CalcTextSize(mid_buf).x;
-        float mid_x = (std::max)(ImGui::GetCursorPosX() + 14.0f, (total_w - mid_w) * 0.5f);
-        if (mid_x + mid_w < total_w - 180.0f) {
+        float mid_x = (std::max)(left_end_x + 14.0f * dpi_scale_, (total_w - mid_w) * 0.5f);
+        if (mid_x + mid_w < total_w - 180.0f * dpi_scale_) {
             ImGui::SameLine(mid_x);
             ImGui::TextUnformatted(mid_buf);
+            left_end_x = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
         }
     }
 
@@ -2653,8 +2699,8 @@ void MasterboardApp::render_status_bar() {
     }
 
     float rw = ImGui::CalcTextSize(right_txt.c_str()).x;
-    float rx = total_w - rw - 4.0f;
-    if (rx > ImGui::GetCursorPosX() + 10.0f) {
+    float rx = total_w - rw - 4.0f * dpi_scale_;
+    if (rx > left_end_x + 10.0f * dpi_scale_) {
         ImGui::SameLine(rx);
         ImGui::TextColored(right_col, "%s", right_txt.c_str());
         if (!status_msg_.empty()) {
@@ -2671,7 +2717,7 @@ void MasterboardApp::render_status_bar() {
     pop_mono_font();
 
     if (ImGui::BeginPopup("##StatusDetailPopup")) {
-        ImGui::PushTextWrapPos(420.0f);
+        ImGui::PushTextWrapPos(420.0f * dpi_scale_);
         ImGui::TextUnformatted(status_msg_.c_str());
         ImGui::PopTextWrapPos();
         ImGui::Separator();
@@ -3008,7 +3054,7 @@ void MasterboardApp::render_tab_regions_compare() {
             lspec.LineWeight = 1.8f;
             lspec.Marker = ImPlotMarker_Circle;
             lspec.MarkerSize = 2.8f;
-            lspec.Flags = ImPlotLineFlags_SkipNaN;
+            lspec.Flags = ImPlotLineFlags_None;
             std::string lid = rr.region.name + "##reg" + std::to_string(rr.region.id);
             ImPlot::PlotLine(lid.c_str(), xs.data(), ys.data(), n, lspec);
         }
@@ -3217,7 +3263,12 @@ void MasterboardApp::render_tab_regions_compare() {
         // Controls & live Delta +/- Stat. SE readout
         ImGui::Checkbox("+/-1 Stat. SE bars", &show_delta_se_bars_);
         draw_help_tooltip("Draw +/-1 statistical Standard Error bars on the Delta curve.");
-        ImGui::SameLine(0.0f, 10.0f);
+        {
+            const float rem_d = (ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x) - ImGui::GetItemRectMax().x;
+            if (rem_d >= 290.0f * dpi_scale_) {
+                ImGui::SameLine(0.0f, 10.0f * dpi_scale_);
+            }
+        }
         push_mono_font();
         ImGui::AlignTextToFramePadding();
         if (cur_valid) {
@@ -3313,7 +3364,7 @@ void MasterboardApp::render_tab_regions_compare() {
             dspec.LineWeight = 1.8f;
             dspec.Marker = ImPlotMarker_Diamond;
             dspec.MarkerSize = 2.4f;
-            dspec.Flags = ImPlotLineFlags_SkipNaN;
+            dspec.Flags = ImPlotLineFlags_None;
             std::string dtitle = regs[idx_b].region.name + " - " + regs[idx_a].region.name +
                                  (show_delta_se_bars_ ? " (+/- 1 Stat. SE)" : "");
             ImPlot::PlotLine(dtitle.c_str(), xs.data(), ds.data(), n, dspec);
@@ -3346,7 +3397,8 @@ void MasterboardApp::render_tab_regions_compare() {
         push_mono_font();
         if (ImGui::BeginTable("##RegCompTbl", 9,
                               ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
-                              ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp,
+                              ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX |
+                              ImGuiTableFlags_SizingStretchProp,
                               ImVec2(0.0f, 160.0f * dpi_scale_))) {
             ImGui::TableSetupScrollFreeze(0, 1);
             ImGui::TableSetupColumn("Charge",   ImGuiTableColumnFlags_WidthFixed, 64.0f * dpi_scale_);
@@ -3689,7 +3741,7 @@ void MasterboardApp::render_tab_pixel_inspector() {
             wspec.LineColor = dark_mode_ ? ImVec4(0.70f, 0.70f, 0.74f, 0.65f)
                                          : ImVec4(0.28f, 0.28f, 0.30f, 0.70f);
             wspec.LineWeight = 2.0f;
-            wspec.Flags = ImPlotLineFlags_SkipNaN;
+            wspec.Flags = ImPlotLineFlags_None;
             ImPlot::PlotLine("Whole Chip Mean", xs.data(), ys.data(), n, wspec);
         }
 
@@ -3707,7 +3759,7 @@ void MasterboardApp::render_tab_pixel_inspector() {
             ImPlotSpec rspec;
             rspec.LineColor = to_imvec4(rr.region.color, 0.75f);
             rspec.LineWeight = 1.5f;
-            rspec.Flags = ImPlotLineFlags_SkipNaN;
+            rspec.Flags = ImPlotLineFlags_None;
             std::string lbl = "ROI: " + rr.region.name + "##pr" + std::to_string(rr.region.id);
             ImPlot::PlotLine(lbl.c_str(), xs.data(), ys.data(), n, rspec);
         }
@@ -3734,7 +3786,7 @@ void MasterboardApp::render_tab_pixel_inspector() {
             ImPlotSpec pspec;
             pspec.LineColor = col;
             pspec.LineWeight = 2.4f;
-            pspec.Flags = ImPlotLineFlags_SkipNaN;
+            pspec.Flags = ImPlotLineFlags_None;
             ImPlot::PlotLine(plbl, qs.data(), ys.data(), n, pspec);
 
             if (show_raw_markers_ && static_cast<int>(rep.curve_raw.size()) == n) {
@@ -3852,12 +3904,16 @@ void MasterboardApp::render_tab_always_dead() {
                 info.total_dead_pixels, info.total_pixels, dead_pct);
     pop_mono_font();
 
-    ImGui::SameLine();
+    {
+        const float btns_w = 270.0f * dpi_scale_;
+        const float rem_ad = (ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x) - ImGui::GetItemRectMax().x;
+        if (rem_ad >= btns_w) ImGui::SameLine();
+    }
     if (ImGui::SmallButton("Show on 2D Map")) {
         map_layer_ = MapLayer::DeadPixels;
         dirty_texture_ = true;
     }
-    ImGui::SameLine(0.0f, 4.0f);
+    ImGui::SameLine(0.0f, 4.0f * dpi_scale_);
     if (ImGui::SmallButton("Save Dead Pixels (.csv)...")) {
         export_dead_pixels_csv();
     }
@@ -4119,10 +4175,12 @@ void MasterboardApp::render_tab_profiles() {
 
         const auto& rm = cached_chip_summary_.row_means;
         if (!rm.empty()) {
+            int fin_c = 0; for (double v : rm) if (std::isfinite(v)) ++fin_c;
             ImPlotSpec wspec;
             wspec.LineColor = dark_mode_ ? ImVec4(0.32f, 0.62f, 0.86f, 0.95f) : ImVec4(0.11f, 0.37f, 0.62f, 0.95f);
             wspec.LineWeight = 1.5f;
-            wspec.Flags = ImPlotLineFlags_SkipNaN;
+            if (fin_c == 1) { wspec.Marker = ImPlotMarker_Circle; wspec.MarkerSize = 3.5f; }
+            wspec.Flags = ImPlotLineFlags_None;
             ImPlot::PlotLine("Whole Chip", rm.data(), static_cast<int>(rm.size()), 1.0, 0.0, wspec);
         }
 
@@ -4131,10 +4189,12 @@ void MasterboardApp::render_tab_profiles() {
                 if (cur_slot >= static_cast<int>(rr.at_charges.size())) continue;
                 const auto& rrm = rr.at_charges[cur_slot].row_means;
                 if (rrm.empty()) continue;
+                int fin_c = 0; for (double v : rrm) if (std::isfinite(v)) ++fin_c;
                 ImPlotSpec rspec;
                 rspec.LineColor = to_imvec4(rr.region.color, 0.90f);
                 rspec.LineWeight = 1.4f;
-                rspec.Flags = ImPlotLineFlags_SkipNaN;
+                if (fin_c == 1) { rspec.Marker = ImPlotMarker_Circle; rspec.MarkerSize = 3.5f; }
+                rspec.Flags = ImPlotLineFlags_None;
                 std::string lbl = rr.region.name + "##rowp" + std::to_string(rr.region.id);
                 ImPlot::PlotLine(lbl.c_str(), rrm.data(), static_cast<int>(rrm.size()),
                                  1.0, static_cast<double>(rr.region.row_min), rspec);
@@ -4162,10 +4222,12 @@ void MasterboardApp::render_tab_profiles() {
 
         const auto& cm = cached_chip_summary_.col_means;
         if (!cm.empty()) {
+            int fin_c = 0; for (double v : cm) if (std::isfinite(v)) ++fin_c;
             ImPlotSpec wspec;
             wspec.LineColor = dark_mode_ ? ImVec4(0.28f, 0.72f, 0.48f, 0.95f) : ImVec4(0.10f, 0.50f, 0.28f, 0.95f);
             wspec.LineWeight = 1.5f;
-            wspec.Flags = ImPlotLineFlags_SkipNaN;
+            if (fin_c == 1) { wspec.Marker = ImPlotMarker_Circle; wspec.MarkerSize = 3.5f; }
+            wspec.Flags = ImPlotLineFlags_None;
             ImPlot::PlotLine("Whole Chip", cm.data(), static_cast<int>(cm.size()), 1.0, 0.0, wspec);
         }
 
@@ -4174,10 +4236,12 @@ void MasterboardApp::render_tab_profiles() {
                 if (cur_slot >= static_cast<int>(rr.at_charges.size())) continue;
                 const auto& rcm = rr.at_charges[cur_slot].col_means;
                 if (rcm.empty()) continue;
+                int fin_c = 0; for (double v : rcm) if (std::isfinite(v)) ++fin_c;
                 ImPlotSpec rspec;
                 rspec.LineColor = to_imvec4(rr.region.color, 0.90f);
                 rspec.LineWeight = 1.4f;
-                rspec.Flags = ImPlotLineFlags_SkipNaN;
+                if (fin_c == 1) { rspec.Marker = ImPlotMarker_Circle; rspec.MarkerSize = 3.5f; }
+                rspec.Flags = ImPlotLineFlags_None;
                 std::string lbl = rr.region.name + "##colp" + std::to_string(rr.region.id);
                 ImPlot::PlotLine(lbl.c_str(), rcm.data(), static_cast<int>(rcm.size()),
                                  1.0, static_cast<double>(rr.region.col_min), rspec);
@@ -4385,6 +4449,9 @@ void MasterboardApp::sync_pub_config_from_ui() {
     pub_cfg_.overlay_dead_on_tot     = show_dead_overlay_;
     pub_cfg_.show_dead_labels        = show_dead_labels_;
     pub_cfg_.show_sigma_bars         = show_sigma_band_;
+    pub_cfg_.show_delta_se_bars      = show_delta_se_bars_;
+    pub_cfg_.overlay_regions_profiles = overlay_regions_profiles_;
+    pub_cfg_.show_raw_markers        = show_raw_markers_;
     pub_cfg_.show_col250_guide       = show_ref_col_;
     pub_cfg_.ref_col                 = ref_col_;
     pub_cfg_.hist_as_density         = hist_as_density_;
@@ -4496,14 +4563,18 @@ void MasterboardApp::render_tab_publication_export() {
             pub_cfg_.selected[i] = v;
         }
     };
+    auto wrap_same_line = [&](float next_w, float spacing) {
+        const float rem = (ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x) - ImGui::GetItemRectMax().x;
+        if (rem >= next_w) ImGui::SameLine(0.0f, spacing);
+    };
     if (ImGui::SmallButton("Select All")) {
         set_all_diagrams(true);
     }
-    ImGui::SameLine(0.0f, 4.0f);
+    wrap_same_line(52.0f * dpi_scale_, 4.0f * dpi_scale_);
     if (ImGui::SmallButton("Clear")) {
         set_all_diagrams(false);
     }
-    ImGui::SameLine(0.0f, 4.0f);
+    wrap_same_line(68.0f * dpi_scale_, 4.0f * dpi_scale_);
     if (ImGui::SmallButton("2D Maps")) {
         set_all_diagrams(false);
         pub_cfg_.selected[static_cast<int>(PubDiagramId::ChipToTMap)] = true;
@@ -4511,7 +4582,7 @@ void MasterboardApp::render_tab_publication_export() {
         pub_cfg_.selected[static_cast<int>(PubDiagramId::AlwaysDeadMap)] = true;
     }
     draw_help_tooltip("Select all three 2D spatial chip maps (ToT, Turn-on Q, Always-Dead).");
-    ImGui::SameLine(0.0f, 4.0f);
+    wrap_same_line(110.0f * dpi_scale_, 4.0f * dpi_scale_);
     if (ImGui::SmallButton("Diagnostic Set")) {
         set_all_diagrams(false);
         pub_cfg_.selected[static_cast<int>(PubDiagramId::ChipToTMap)] = true;
@@ -4523,7 +4594,7 @@ void MasterboardApp::render_tab_publication_export() {
         pub_cfg_.selected[static_cast<int>(PubDiagramId::DeadSpatialProfiles)] = true;
     }
     draw_help_tooltip("Full diagnostic figure set (2D maps, 1D profiles, multi-charge distributions, and dead-pixel profiles).");
-    ImGui::SameLine(0.0f, 4.0f);
+    wrap_same_line(142.0f * dpi_scale_, 4.0f * dpi_scale_);
     if (ImGui::SmallButton("Region Compare Set")) {
         set_all_diagrams(false);
         pub_cfg_.selected[static_cast<int>(PubDiagramId::ChipToTMap)] = true;
@@ -4538,7 +4609,7 @@ void MasterboardApp::render_tab_publication_export() {
     for (int i = 0; i < static_cast<int>(PubDiagramId::COUNT); ++i) {
         if (pub_cfg_.selected[i]) ++n_checked_diagrams;
     }
-    ImGui::SameLine(0.0f, 10.0f);
+    wrap_same_line(115.0f * dpi_scale_, 10.0f * dpi_scale_);
     push_mono_font();
     ImGui::TextDisabled("[%d / %d selected]", n_checked_diagrams, static_cast<int>(PubDiagramId::COUNT));
     pop_mono_font();
@@ -4603,7 +4674,8 @@ void MasterboardApp::render_tab_publication_export() {
         ImGui::PopID();
     };
 
-    if (ImGui::BeginTable("##PubChecklistCols", 2,
+    const bool two_cols = (ImGui::GetContentRegionAvail().x >= 560.0f * dpi_scale_);
+    if (ImGui::BeginTable("##PubChecklistCols", two_cols ? 2 : 1,
                           ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoBordersInBody)) {
         ImGui::TableNextRow();
 
@@ -4623,8 +4695,12 @@ void MasterboardApp::render_tab_publication_export() {
         ImGui::TextColored(active_accent, "Dead Pixels");
         render_diagram_item(PubDiagramId::DeadSpatialProfiles);
 
-        // Column 1: Regions, Histograms, Pixels
-        ImGui::TableNextColumn();
+        // Column 1 (or stacked in narrow layout): Regions, Histograms, Pixels
+        if (two_cols) {
+            ImGui::TableNextColumn();
+        } else {
+            ImGui::Spacing();
+        }
         ImGui::TextColored(active_accent, "Regions");
         render_diagram_item(PubDiagramId::MeanToTvsCharge);
         render_diagram_item(PubDiagramId::DeltaToTvsCharge);
@@ -4693,25 +4769,29 @@ void MasterboardApp::render_tab_publication_export() {
     ImGui::Spacing();
 
     // Resolution selector
+    auto wrap_secb = [&](float next_w, float spacing) {
+        const float rem = (ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x) - ImGui::GetItemRectMax().x;
+        if (rem >= next_w) ImGui::SameLine(0.0f, spacing);
+    };
     ImGui::AlignTextToFramePadding();
     ImGui::TextDisabled("Resolution:");
-    ImGui::SameLine(0.0f, 8.0f);
+    wrap_secb(145.0f * dpi_scale_, 8.0f * dpi_scale_);
     ImGui::RadioButton("Slide (1200x800)", &pub_res_preset_, 0);
-    ImGui::SameLine(0.0f, 10.0f);
+    wrap_secb(185.0f * dpi_scale_, 10.0f * dpi_scale_);
     ImGui::RadioButton("Publication (1800x1200)", &pub_res_preset_, 1);
-    ImGui::SameLine(0.0f, 10.0f);
+    wrap_secb(195.0f * dpi_scale_, 10.0f * dpi_scale_);
     ImGui::RadioButton("Print 300-DPI (2400x1600)", &pub_res_preset_, 2);
 
     // Output Formats selector
     ImGui::AlignTextToFramePadding();
     ImGui::TextDisabled("Formats:   ");
-    ImGui::SameLine(0.0f, 8.0f);
+    wrap_secb(145.0f * dpi_scale_, 8.0f * dpi_scale_);
     ImGui::Checkbox("PNG (Antialiased)", &pub_cfg_.export_png);
     draw_help_tooltip("High-resolution raster PNG rendered via native Win32 GDI+ with antialiased vector graphics.");
-    ImGui::SameLine(0.0f, 10.0f);
+    wrap_secb(110.0f * dpi_scale_, 10.0f * dpi_scale_);
     ImGui::Checkbox("Vector SVG", &pub_cfg_.export_svg);
     draw_help_tooltip("Scalable vector graphics (.svg) suitable for LaTeX / Illustrator / Inkscape editing.");
-    ImGui::SameLine(0.0f, 10.0f);
+    wrap_secb(175.0f * dpi_scale_, 10.0f * dpi_scale_);
     ImGui::Checkbox("CERN ROOT Macro (.C)", &pub_cfg_.export_root_macro);
     draw_help_tooltip("Standalone empirical ATLASStyle CERN ROOT .C macro for the checked diagrams.");
 

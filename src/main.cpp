@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -150,6 +151,9 @@ void CreateRenderTarget() {
 }
 
 void CleanupRenderTarget() {
+    if (g_pd3dDeviceContext) {
+        g_pd3dDeviceContext->OMSetRenderTargets(0, nullptr, nullptr);
+    }
     if (g_mainRenderTargetView) {
         g_mainRenderTargetView->Release();
         g_mainRenderTargetView = nullptr;
@@ -452,36 +456,36 @@ std::string parse_cli_file_arg(int argc, char** argv) {
     return {};
 }
 
-ImFont* rebuild_fonts(float dpi_scale) {
+ImFont* init_fonts() {
     ImGuiIO& io = ImGui::GetIO();
     io.Fonts->Clear();
-
-    const float clamped = std::clamp(dpi_scale, 0.75f, 3.0f);
-    const float ui_font_px = std::round(15.0f * clamped);
-    const float mono_font_px = std::round(14.0f * clamped);
 
     ImFontConfig font_cfg;
     font_cfg.OversampleH = 2;
     font_cfg.OversampleV = 2;
     font_cfg.PixelSnapH = true;
 
-    const char* segoe_path = "C:\\Windows\\Fonts\\segoeui.ttf";
-    if (std::filesystem::exists(segoe_path)) {
-        io.Fonts->AddFontFromFileTTF(segoe_path, ui_font_px, &font_cfg);
-    } else {
+    wchar_t win_dir[MAX_PATH] = {};
+    UINT wlen = GetWindowsDirectoryW(win_dir, MAX_PATH);
+    std::wstring fonts_dir = (wlen > 0 && wlen < MAX_PATH) ? (std::wstring(win_dir) + L"\\Fonts\\")
+                                                          : L"C:\\Windows\\Fonts\\";
+
+    auto try_add_ttf = [&](const wchar_t* file_name, float px) -> ImFont* {
+        std::error_code ec;
+        std::filesystem::path p(fonts_dir + file_name);
+        if (!std::filesystem::exists(p, ec) || ec) return nullptr;
+        std::string utf8 = itk::wide_to_utf8_path(p.wstring());
+        if (utf8.empty()) return nullptr;
+        return io.Fonts->AddFontFromFileTTF(utf8.c_str(), px, &font_cfg);
+    };
+
+    if (!try_add_ttf(L"segoeui.ttf", 15.0f)) {
         io.Fonts->AddFontDefault();
     }
 
-    ImFont* mono_font = nullptr;
-    const char* consola_path = "C:\\Windows\\Fonts\\consola.ttf";
-    const char* lucon_path = "C:\\Windows\\Fonts\\lucon.ttf";
-    if (std::filesystem::exists(consola_path)) {
-        mono_font = io.Fonts->AddFontFromFileTTF(consola_path, mono_font_px, &font_cfg);
-    } else if (std::filesystem::exists(lucon_path)) {
-        mono_font = io.Fonts->AddFontFromFileTTF(lucon_path, mono_font_px, &font_cfg);
-    } else {
-        mono_font = io.Fonts->AddFontDefault();
-    }
+    ImFont* mono_font = try_add_ttf(L"consola.ttf", 14.0f);
+    if (!mono_font) mono_font = try_add_ttf(L"lucon.ttf", 14.0f);
+    if (!mono_font) mono_font = io.Fonts->AddFontDefault();
     return mono_font;
 }
 
@@ -521,24 +525,31 @@ int main(int argc, char** argv) {
     wc.lpszClassName = L"Fireview_ATLAS_ITkPixV2_DX11";
     RegisterClassExW(&wc);
 
-    // Clamp initial window size cleanly to primary monitor work area
+    // Clamp initial window size cleanly to primary monitor work area, scaled by monitor DPI
     RECT work_area = {0, 0, 1920, 1080};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work_area, 0);
     int avail_w = work_area.right - work_area.left;
     int avail_h = work_area.bottom - work_area.top;
-    int win_w = (std::min)(1560, (std::max)(1100, avail_w - 40));
-    int win_h = (std::min)(940, (std::max)(720, avail_h - 40));
+    HMONITOR prim_mon = MonitorFromPoint(POINT{work_area.left, work_area.top}, MONITOR_DEFAULTTOPRIMARY);
+    float init_dpi = prim_mon ? ImGui_ImplWin32_GetDpiScaleForMonitor(prim_mon) : 1.0f;
+    if (init_dpi < 0.75f || init_dpi > 3.0f) init_dpi = 1.0f;
+    int win_w = (std::min)(static_cast<int>(std::lround(1560.0f * init_dpi)), (std::max)(900, avail_w - 40));
+    int win_h = (std::min)(static_cast<int>(std::lround(940.0f * init_dpi)), (std::max)(640, avail_h - 40));
     int pos_x = work_area.left + (avail_w - win_w) / 2;
     int pos_y = work_area.top + (avail_h - win_h) / 2;
 
     HWND hwnd = CreateWindowExW(
         WS_EX_ACCEPTFILES,
         wc.lpszClassName,
-        L"Fireview v1.5.2 - ATLAS ITkPixV2 Calibration Viewer",
+        L"Fireview v1.5.3 - ATLAS ITkPixV2 Calibration Viewer",
         WS_OVERLAPPEDWINDOW,
         pos_x, pos_y, win_w, win_h,
         nullptr, nullptr, wc.hInstance, nullptr);
     g_hwnd = hwnd;
+    if (!hwnd) {
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+        return 1;
+    }
 
     if (!CreateDeviceD3D(hwnd)) {
         CleanupDeviceD3D();
@@ -563,10 +574,20 @@ int main(int argc, char** argv) {
     // Dual typography: Segoe UI for controls + Consolas for tabular readouts and tables
     float dpi_scale = ImGui_ImplWin32_GetDpiScaleForHwnd(hwnd);
     if (dpi_scale < 0.75f || dpi_scale > 3.0f) dpi_scale = 1.0f;
-    ImFont* mono_font = rebuild_fonts(dpi_scale);
+    ImFont* mono_font = init_fonts();
 
-    ImGui_ImplWin32_Init(hwnd);
-    g_imgui_dx11_initialized = ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
+    const bool win32_ok = ImGui_ImplWin32_Init(hwnd);
+    g_imgui_dx11_initialized = win32_ok && ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
+    if (!win32_ok || !g_imgui_dx11_initialized) {
+        if (g_imgui_dx11_initialized) ImGui_ImplDX11_Shutdown();
+        if (win32_ok) ImGui_ImplWin32_Shutdown();
+        ImPlot::DestroyContext();
+        ImGui::DestroyContext();
+        CleanupDeviceD3D();
+        DestroyWindow(hwnd);
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+        return 1;
+    }
 
     const bool gpu_ready = g_gpuEngine.init(g_pd3dDevice, g_pd3dDeviceContext);
 
@@ -676,10 +697,6 @@ int main(int argc, char** argv) {
 
         if (g_dpi_changed) {
             g_dpi_changed = false;
-            ImGui_ImplDX11_InvalidateDeviceObjects();
-            ImFont* new_mono = rebuild_fonts(g_pending_dpi_scale);
-            ImGui_ImplDX11_CreateDeviceObjects();
-            app.set_mono_font(new_mono);
             app.set_dpi_scale(g_pending_dpi_scale);
         }
 
@@ -694,6 +711,12 @@ int main(int argc, char** argv) {
                 }
             } else if (SUCCEEDED(rhr)) {
                 CreateRenderTarget();
+            } else {
+                CreateRenderTarget();
+                if (!g_mainRenderTargetView && !recreate_dx11_device(hwnd, app)) {
+                    done = true;
+                    break;
+                }
             }
         }
 

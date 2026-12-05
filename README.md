@@ -38,10 +38,10 @@ build\Fireview.exe
 ### Windows release package
 
 ```bat
-package_release.bat v1.5.2
+package_release.bat v1.5.3
 ```
 
-This creates `dist\Fireview_v1.5.2_win64.zip` (v1.5.2 hardens the native `.root` basket parser and DX11 device-loss shutdown, preserves full double precision and `[0, 16)` bin-boundary snap in generated ROOT macros, and scales all 2D canvas labels and wrap checks for HiDPI displays).
+This creates `dist\Fireview_v1.5.3_win64.zip` (v1.5.3 uses dynamic `FontScaleDpi` scaling across monitors, hardens native `.root` basket/decompression bounds and DX11 resize recovery, ensures full ROOT macro colormap/TLatex/edge-case parity, enforces NaN gaps in ImPlot traces/profiles, and fixes status bar and HiDPI wrapping).
 
 ### CMake (Windows Win32 / DirectX 11)
 
