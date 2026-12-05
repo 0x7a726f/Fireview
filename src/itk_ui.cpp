@@ -1464,6 +1464,21 @@ float MasterboardApp::render_main_menu_bar() {
             if (ImGui::MenuItem("Reset All Plot Scales")) {
                 ++plot_reset_gen_;
             }
+            if (ImGui::BeginMenu("Plot Height")) {
+                if (ImGui::MenuItem("Compact (0.75x)", nullptr, std::fabs(plot_height_scale_ - 0.75f) < 0.01f)) {
+                    plot_height_scale_ = 0.75f;
+                }
+                if (ImGui::MenuItem("Standard (1.0x)", nullptr, std::fabs(plot_height_scale_ - 1.0f) < 0.01f)) {
+                    plot_height_scale_ = 1.0f;
+                }
+                if (ImGui::MenuItem("Tall (1.3x)", nullptr, std::fabs(plot_height_scale_ - 1.3f) < 0.01f)) {
+                    plot_height_scale_ = 1.3f;
+                }
+                if (ImGui::MenuItem("Extra Tall (1.6x)", nullptr, std::fabs(plot_height_scale_ - 1.6f) < 0.01f)) {
+                    plot_height_scale_ = 1.6f;
+                }
+                ImGui::EndMenu();
+            }
             ImGui::EndMenu();
         }
 
@@ -3033,7 +3048,7 @@ void MasterboardApp::render_tab_regions_compare() {
         ++plot_reset_gen_;
     }
 
-    if (ImPlot::BeginPlot("Mean ToT vs Injected Charge", ImVec2(-1.0f, 220.0f))) {
+    if (ImPlot::BeginPlot("Mean ToT vs Injected Charge", ImVec2(-1.0f, 340.0f * plot_height_scale_))) {
         ImPlot::SetupAxes("Injected Charge [e-]", "Mean ToT [BC]");
         ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, q_max_axis, plot_cond);
         ImPlot::SetupAxisLimits(ImAxis_Y1, 0.0, 15.8, plot_cond);
@@ -3135,7 +3150,7 @@ void MasterboardApp::render_tab_regions_compare() {
         hist0_ymax = compute_robust_hist_ymax(all_bins, hist_as_density_ ? 0.5 : 10.0);
     }
 
-    if (ImPlot::BeginPlot("ToT Distribution @ Active Charge (0.1 BC Bins)", ImVec2(-1.0f, 185.0f))) {
+    if (ImPlot::BeginPlot("ToT Distribution @ Active Charge (0.1 BC Bins)", ImVec2(-1.0f, 290.0f * plot_height_scale_))) {
         ImPlot::SetupAxes("ToT [BC]", hist_as_density_ ? "Density [1/BC]" : "Count");
         ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, 16.0, plot_cond);
         ImPlot::SetupAxisLimits(ImAxis_Y1, 0.0, hist0_ymax, hist0_y_cond);
@@ -3410,10 +3425,9 @@ void MasterboardApp::render_tab_regions_compare() {
         };
 
         if (show_delta_se_strip_) {
-            float row_ratios[2] = {0.66f, 0.34f};
-            if (ImPlot::BeginSubplots("##DeltaWithSESubplots", 2, 1, ImVec2(-1.0f, 240.0f),
+            if (ImPlot::BeginSubplots("##DeltaWithSESubplots", 2, 1, ImVec2(-1.0f, 390.0f * plot_height_scale_),
                                       ImPlotSubplotFlags_LinkAllX | ImPlotSubplotFlags_NoTitle,
-                                      row_ratios)) {
+                                      delta_sub_ratios_)) {
                 draw_delta_main_plot("Delta Mean ToT (B - A)", ImVec2(-1.0f, 0.0f), true);
 
                 if (ImPlot::BeginPlot("##DeltaSEPlot", ImVec2(-1.0f, 0.0f), ImPlotFlags_NoTitle)) {
@@ -3444,7 +3458,7 @@ void MasterboardApp::render_tab_regions_compare() {
                 ImPlot::EndSubplots();
             }
         } else {
-            draw_delta_main_plot("Delta Mean ToT (B - A)", ImVec2(-1.0f, 165.0f), false);
+            draw_delta_main_plot("Delta Mean ToT (B - A)", ImVec2(-1.0f, 280.0f * plot_height_scale_), false);
         }
 
         if (reset_diff) {
@@ -3751,7 +3765,7 @@ void MasterboardApp::render_tab_pixel_inspector() {
         ++plot_reset_gen_;
     }
 
-    if (ImPlot::BeginPlot("Pixel vs Region & Whole-Chip Traces", ImVec2(-1.0f, 250.0f))) {
+    if (ImPlot::BeginPlot("Pixel vs Region & Whole-Chip Traces", ImVec2(-1.0f, 360.0f * plot_height_scale_))) {
         ImPlot::SetupAxes("Injected Charge [e-]", "ToT [BC]");
         ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, q_max_axis, plot_cond);
         ImPlot::SetupAxisLimits(ImAxis_Y1, 0.0, 15.8, plot_cond);
@@ -4009,7 +4023,7 @@ void MasterboardApp::render_tab_always_dead() {
     std::snprintf(dead_col_title, sizeof(dead_col_title), "Dead Pixels per Column (0-%d)", info.n_cols - 1);
     std::snprintf(dead_row_title, sizeof(dead_row_title), "Dead Pixels per Row (0-%d)", info.n_rows - 1);
 
-    if (ImPlot::BeginPlot(dead_col_title, ImVec2(-1.0f, 155.0f))) {
+    if (ImPlot::BeginPlot(dead_col_title, ImVec2(-1.0f, 240.0f * plot_height_scale_))) {
         ImPlot::SetupAxes("Column Index", "Dead Count");
         ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, static_cast<double>(info.n_cols), plot_cond);
         ImPlot::SetupAxisLimits(ImAxis_Y1, 0.0, dead_col_ymax, plot_cond);
@@ -4035,7 +4049,7 @@ void MasterboardApp::render_tab_always_dead() {
     }
 
     // ---- Histogram 2: Dead Pixels per Row ----
-    if (ImPlot::BeginPlot(dead_row_title, ImVec2(-1.0f, 155.0f))) {
+    if (ImPlot::BeginPlot(dead_row_title, ImVec2(-1.0f, 240.0f * plot_height_scale_))) {
         ImPlot::SetupAxes("Row Index", "Dead Count");
         ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, static_cast<double>(info.n_rows), plot_cond);
         ImPlot::SetupAxisLimits(ImAxis_Y1, 0.0, dead_row_ymax, plot_cond);
@@ -4200,7 +4214,7 @@ void MasterboardApp::render_tab_profiles() {
     std::snprintf(col_prof_title, sizeof(col_prof_title), "Column Average ToT Profile (%d Columns)", info.n_cols);
     std::snprintf(col_x_lbl, sizeof(col_x_lbl), "Column Index [0..%d]", info.n_cols - 1);
 
-    if (ImPlot::BeginPlot(row_prof_title, ImVec2(-1.0f, 195.0f))) {
+    if (ImPlot::BeginPlot(row_prof_title, ImVec2(-1.0f, 295.0f * plot_height_scale_))) {
         ImPlot::SetupAxes(row_x_lbl, "Mean ToT [BC]");
         ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, static_cast<double>(info.n_rows - 1), plot_cond);
         ImPlot::SetupAxisLimits(ImAxis_Y1, row_ylo, row_yhi, prof_y_cond);
@@ -4233,7 +4247,7 @@ void MasterboardApp::render_tab_profiles() {
     }
 
     // ---- 2. Column Average Profile ----
-    if (ImPlot::BeginPlot(col_prof_title, ImVec2(-1.0f, 195.0f))) {
+    if (ImPlot::BeginPlot(col_prof_title, ImVec2(-1.0f, 295.0f * plot_height_scale_))) {
         ImPlot::SetupAxes(col_x_lbl, "Mean ToT [BC]");
         ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, static_cast<double>(info.n_cols - 1), plot_cond);
         ImPlot::SetupAxisLimits(ImAxis_Y1, col_ylo, col_yhi, prof_y_cond);
@@ -4348,8 +4362,8 @@ void MasterboardApp::render_tab_profiles() {
 
     const int n_mq = static_cast<int>(src.at_charges.size());
     if (multi_q_split_panels_ && n_mq > 1) {
-        const float strip_h = 84.0f;
-        const float sub_h = (std::max)(210.0f, strip_h * static_cast<float>(n_mq) + 28.0f);
+        const float strip_h = 125.0f * plot_height_scale_;
+        const float sub_h = (std::max)(300.0f * plot_height_scale_, strip_h * static_cast<float>(n_mq) + 28.0f);
         if (ImPlot::BeginSubplots("##MultiQSubplots", n_mq, 1, ImVec2(-1.0f, sub_h),
                                   ImPlotSubplotFlags_LinkAllX | ImPlotSubplotFlags_LinkAllY |
                                       ImPlotSubplotFlags_NoTitle)) {
@@ -4394,7 +4408,7 @@ void MasterboardApp::render_tab_profiles() {
             }
             ImPlot::EndSubplots();
         }
-    } else if (ImPlot::BeginPlot("Multi-Charge ToT Distributions (0.1 BC Bins)", ImVec2(-1.0f, 210.0f))) {
+    } else if (ImPlot::BeginPlot("Multi-Charge ToT Distributions (0.1 BC Bins)", ImVec2(-1.0f, 320.0f * plot_height_scale_))) {
         ImPlot::SetupAxes("ToT [BC]", hist_as_density_ ? "Density [1/BC]" : "Count");
         ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, 16.0, plot_cond);
         ImPlot::SetupAxisLimits(ImAxis_Y1, 0.0, mq_ymax, mq_y_cond);

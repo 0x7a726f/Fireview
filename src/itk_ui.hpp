@@ -224,6 +224,8 @@ private:
     bool show_delta_se_bars_ = true;
     bool show_delta_se_strip_ = true;
     bool hist_as_density_ = true;
+    float plot_height_scale_ = 1.0f;
+    float delta_sub_ratios_[2] = {0.66f, 0.34f};
     int diff_reg_a_id_ = -1;
     int diff_reg_b_id_ = -1;
     int plot_reset_gen_ = 1;

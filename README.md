@@ -38,10 +38,10 @@ build\Fireview.exe
 ### Windows release package
 
 ```bat
-package_release.bat v1.4.4
+package_release.bat v1.4.5
 ```
 
-This creates `dist\Fireview_v1.4.4_win64.zip` (v1.4.4 adds a live `Delta +/- SE` readout, linked `SE(Q)` strip, hover uncertainty tooltips, and a two-pad Figure 05 layout).
+This creates `dist\Fireview_v1.4.5_win64.zip` (v1.4.5 increases interactive UI plot heights across every tab and adds `View -> Plot Height`).
 
 ### CMake (Windows Win32 / DirectX 11)
 
