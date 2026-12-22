@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+#include "itk_json_loader.hpp"
+
 namespace itk {
 
 static constexpr int HIST_BINS = 160;
@@ -152,6 +154,14 @@ struct DatasetInfo {
     bool is_plateau_compressed = false;
     int total_dead_pixels = 0;
     std::vector<double> charges;
+
+    // JSON / YARR source metadata (populated for .json 1-energy & sweep loads)
+    bool is_json_source = false;
+    bool is_json_sweep = false;
+    std::string module_sn;
+    std::string chip_id;
+    std::string ring_type;
+    std::vector<std::string> source_json_files;
 };
 
 class ITKDataset {
@@ -162,12 +172,20 @@ public:
     ITKDataset(const ITKDataset&) = delete;
     ITKDataset& operator=(const ITKDataset&) = delete;
 
-    // Loads a .root or .itkbin file.
+    // Loads a .root, .json (1-energy or self-contained sweep), or .itkbin file.
     // Order:
     //  1) Direct .itkbin mmap load if input is .itkbin or valid cache exists (~0.4 ms)
-    //  2) Native CERN ROOT in-process TFile/TTreeReader if compiled with USE_CERN_ROOT
-    //  3) External engine/itk_root_extractor or `root` CLI macro if CERN ROOT is installed
+    //  2) Native C++17 streaming YARR Histo2d / sweep JSON parser for .json inputs
+    //  3) Native CERN ROOT in-process TFile/TTreeReader if compiled with USE_CERN_ROOT
+    //  4) Built-in pure C++17 ROOT TFile/TBasket reader, external extractor, or `root` CLI
     bool load(const std::string& path, bool force_rebuild, std::string& err_msg);
+
+    // Loads a discovered multi-energy (or single-energy) YARR JSON chip candidate.
+    bool load_json_candidate(const JsonDatasetCandidate& cand, bool force_rebuild, std::string& err_msg);
+
+    // Loads one or multiple user-selected/dropped YARR JSON files (auto-assembling a sweep when >1).
+    bool load_json_files(const std::vector<std::string>& json_paths, bool force_rebuild, std::string& err_msg);
+
     void close();
 
     bool is_loaded() const { return loaded_; }

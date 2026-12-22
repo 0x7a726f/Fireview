@@ -17,6 +17,8 @@ namespace itk {
 
 struct PlatformHooks {
     std::function<std::string()> open_root_dialog;
+    std::function<std::vector<std::string>()> open_files_dialog;
+    std::function<std::string(const std::string& initial_dir)> open_json_folder_dialog;
     std::function<std::string(const std::string& default_name,
                               const std::string& filter_label,
                               const std::string& ext)> save_file_dialog;
@@ -57,9 +59,16 @@ public:
     void init(const std::string& app_dir,
               const PlatformHooks& hooks,
               const std::string& initial_file = "");
+    void init_with_paths(const std::string& app_dir,
+                         const PlatformHooks& hooks,
+                         const std::vector<std::string>& initial_paths);
 
     bool load_file(const std::string& path, bool force_rebuild = false);
+    bool load_json_candidate(const JsonDatasetCandidate& cand, bool force_rebuild = false);
+    bool load_json_files(const std::vector<std::string>& paths, bool force_rebuild = false);
+    void open_json_directory(const std::string& dir_path);
     void on_file_dropped(const std::string& path);
+    void on_paths_dropped(const std::vector<std::string>& paths);
 
     void apply_theme(bool dark);
     void set_dpi_scale(float scale);
@@ -98,8 +107,11 @@ private:
     void apply_preset_quadrants();
 
     // Actions & keyboard shortcuts
+    void finalize_dataset_load(const std::string& track_path, bool check_sibling_sweep);
     void handle_global_shortcuts();
     void open_file_via_dialog();
+    void open_json_folder_via_dialog();
+    void render_json_picker_modal();
     void export_comparison_csv();
     void export_dead_pixels_csv();
 
@@ -138,6 +150,16 @@ private:
     std::string app_dir_;
     std::vector<std::string> discovered_files_;
     int selected_file_idx_ = -1;
+
+    // YARR JSON sweep auto-detection & folder picker state
+    bool has_sibling_sweep_ = false;
+    JsonDatasetCandidate sibling_sweep_cand_;
+    bool json_picker_open_ = false;
+    bool json_picker_request_open_ = false;
+    std::string json_picker_dir_;
+    std::vector<JsonDatasetCandidate> json_picker_candidates_;
+    char json_picker_filter_buf_[96] = "";
+    int json_picker_selected_idx_ = -1;
 
     // Theme & status
     bool dark_mode_ = true;

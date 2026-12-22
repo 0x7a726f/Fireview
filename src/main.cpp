@@ -58,7 +58,7 @@ bool                     g_imgui_dx11_initialized = false;
 // App state for Win32 WndProc handlers
 itk::MasterboardApp*     g_app = nullptr;
 HWND                     g_hwnd = nullptr;
-std::vector<std::string> g_pending_drops;
+std::vector<std::vector<std::string>> g_pending_drop_batches;
 bool                     g_dpi_changed = false;
 float                    g_pending_dpi_scale = 1.0f;
 
@@ -209,21 +209,44 @@ void CleanupDeviceD3D() {
     if (g_pd3dDevice) { g_pd3dDevice->Release(); g_pd3dDevice = nullptr; }
 }
 
-// Native Windows Open File Dialog for .root / .itkbin files (Unicode UTF-8)
-std::string open_file_dialog_root() {
-    wchar_t file_buf[4096] = {};
+// Native Windows Open File Dialog for .root / .json / .itkbin files (supports multi-select for JSON sweeps)
+std::vector<std::string> open_files_dialog() {
+    std::vector<wchar_t> file_buf(65536, L'\0');
     OPENFILENAMEW ofn = {};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = g_hwnd;
-    ofn.lpstrFilter = L"CERN ROOT / ITK Cache (*.root;*.itkbin)\0*.root;*.itkbin\0CERN ROOT Files (*.root)\0*.root\0ITK Binary Cache (*.itkbin)\0*.itkbin\0All Files (*.*)\0*.*\0";
-    ofn.lpstrFile = file_buf;
-    ofn.nMaxFile = static_cast<DWORD>(sizeof(file_buf) / sizeof(file_buf[0]));
-    ofn.lpstrTitle = L"Open ATLAS ITkPixV2 Calibration File (.root / .itkbin)";
-    ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
+    ofn.lpstrFilter =
+        L"Calibration Files (*.root;*.json;*.itkbin)\0*.root;*.json;*.itkbin\0"
+        L"YARR ToT Scan JSON (*.json)\0*.json\0"
+        L"CERN ROOT Files (*.root)\0*.root\0"
+        L"ITK Binary Cache (*.itkbin)\0*.itkbin\0"
+        L"All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = file_buf.data();
+    ofn.nMaxFile = static_cast<DWORD>(file_buf.size());
+    ofn.lpstrTitle = L"Open ATLAS ITkPixV2 Calibration File(s) (.root / .json / .itkbin)";
+    ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER | OFN_ALLOWMULTISELECT;
+    std::vector<std::string> results;
     if (GetOpenFileNameW(&ofn)) {
-        return itk::wide_to_utf8_path(file_buf);
+        const wchar_t* p = file_buf.data();
+        std::wstring first(p);
+        p += first.size() + 1;
+        if (*p == L'\0') {
+            results.push_back(itk::wide_to_utf8_path(first));
+        } else {
+            std::filesystem::path dir(first);
+            while (*p != L'\0') {
+                std::wstring fname(p);
+                results.push_back(itk::wide_to_utf8_path((dir / fname).wstring()));
+                p += fname.size() + 1;
+            }
+        }
     }
-    return {};
+    return results;
+}
+
+std::string open_file_dialog_root() {
+    auto files = open_files_dialog();
+    return files.empty() ? std::string() : files.front();
 }
 
 // Native Windows Save File Dialog for .csv export files (Unicode UTF-8)
@@ -266,7 +289,8 @@ std::string save_file_dialog(const std::string& default_name,
 }
 
 // Native Windows Folder Picker (modern COM IFileOpenDialog with SHBrowseForFolderW fallback)
-std::string pick_folder_dialog(const std::string& initial_dir) {
+std::string pick_folder_dialog(const std::string& initial_dir,
+                               const wchar_t* wtitle = L"Select Output Folder for Exported Diagrams") {
     std::string result;
     bool use_fallback = true;
 
@@ -283,7 +307,7 @@ std::string pick_folder_dialog(const std::string& initial_dir) {
             } else {
                 pfd->SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR);
             }
-            pfd->SetTitle(L"Select Output Folder for Exported Diagrams");
+            pfd->SetTitle(wtitle ? wtitle : L"Select Folder");
 
             if (!initial_dir.empty()) {
                 std::error_code ec;
@@ -324,7 +348,7 @@ std::string pick_folder_dialog(const std::string& initial_dir) {
     if (use_fallback) {
         BROWSEINFOW bi = {};
         bi.hwndOwner = g_hwnd;
-        bi.lpszTitle = L"Select Output Folder for Exported Diagrams";
+        bi.lpszTitle = wtitle ? wtitle : L"Select Folder";
         bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
         PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
         if (pidl) {
@@ -393,9 +417,16 @@ LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         HDROP hDrop = reinterpret_cast<HDROP>(wParam);
         UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
         if (count > 0) {
-            wchar_t path_buf[4096] = {};
-            if (DragQueryFileW(hDrop, 0, path_buf, static_cast<UINT>(sizeof(path_buf) / sizeof(path_buf[0]))) > 0) {
-                g_pending_drops.push_back(itk::wide_to_utf8_path(path_buf));
+            std::vector<std::string> batch;
+            batch.reserve(count);
+            for (UINT i = 0; i < count; ++i) {
+                wchar_t path_buf[4096] = {};
+                if (DragQueryFileW(hDrop, i, path_buf, static_cast<UINT>(sizeof(path_buf) / sizeof(path_buf[0]))) > 0) {
+                    batch.push_back(itk::wide_to_utf8_path(path_buf));
+                }
+            }
+            if (!batch.empty()) {
+                g_pending_drop_batches.push_back(std::move(batch));
             }
         }
         DragFinish(hDrop);
@@ -418,7 +449,7 @@ std::string get_executable_dir() {
     return itk::wide_to_utf8_path(p.parent_path().wstring());
 }
 
-std::string parse_cli_file_arg(int argc, char** argv) {
+std::vector<std::string> parse_cli_paths(int argc, char** argv) {
     std::vector<std::string> args_utf8;
     int wargc = 0;
     LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
@@ -435,25 +466,31 @@ std::string parse_cli_file_arg(int argc, char** argv) {
         }
     }
 
+    std::vector<std::string> out;
+    std::error_code ec;
     for (size_t i = 1; i < args_utf8.size(); ++i) {
         const std::string& arg = args_utf8[i];
         if ((arg == "--file" || arg == "-f") && i + 1 < args_utf8.size()) {
-            return args_utf8[i + 1];
+            out.push_back(args_utf8[++i]);
+            continue;
         }
         if (arg.size() > 7 && arg.rfind("--file=", 0) == 0) {
-            return arg.substr(7);
+            out.push_back(arg.substr(7));
+            continue;
         }
         if (!arg.empty() && arg[0] != '-') {
             std::string low = arg;
             std::transform(low.begin(), low.end(), low.begin(),
                            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
             if ((low.size() >= 5 && low.rfind(".root") == low.size() - 5) ||
-                (low.size() >= 7 && low.rfind(".itkbin") == low.size() - 7)) {
-                return arg;
+                (low.size() >= 5 && low.rfind(".json") == low.size() - 5) ||
+                (low.size() >= 7 && low.rfind(".itkbin") == low.size() - 7) ||
+                std::filesystem::is_directory(std::filesystem::path(itk::utf8_to_wide_path(arg)), ec)) {
+                out.push_back(arg);
             }
         }
     }
-    return {};
+    return out;
 }
 
 ImFont* init_fonts() {
@@ -541,7 +578,7 @@ int main(int argc, char** argv) {
     HWND hwnd = CreateWindowExW(
         WS_EX_ACCEPTFILES,
         wc.lpszClassName,
-        L"Fireview v1.5.3 - ATLAS ITkPixV2 Calibration Viewer",
+        L"Fireview v1.6.0 - ATLAS ITkPixV2 Calibration Viewer",
         WS_OVERLAPPEDWINDOW,
         pos_x, pos_y, win_w, win_h,
         nullptr, nullptr, wc.hInstance, nullptr);
@@ -601,13 +638,19 @@ int main(int argc, char** argv) {
     hooks.open_root_dialog = []() -> std::string {
         return open_file_dialog_root();
     };
+    hooks.open_files_dialog = []() -> std::vector<std::string> {
+        return open_files_dialog();
+    };
+    hooks.open_json_folder_dialog = [](const std::string& initial_dir) -> std::string {
+        return pick_folder_dialog(initial_dir, L"Select YARR JSON Sweep or Production Module Folder");
+    };
     hooks.save_file_dialog = [](const std::string& def_name,
                                 const std::string& filter_label,
                                 const std::string& ext) -> std::string {
         return save_file_dialog(def_name, filter_label, ext);
     };
     hooks.pick_folder_dialog = [](const std::string& initial_dir) -> std::string {
-        return pick_folder_dialog(initial_dir);
+        return pick_folder_dialog(initial_dir, L"Select Output Folder for Exported Diagrams");
     };
     hooks.open_folder = [](const std::string& folder_path) {
         open_folder_in_explorer(folder_path);
@@ -659,8 +702,8 @@ int main(int argc, char** argv) {
     };
 
     std::string app_dir = get_executable_dir();
-    std::string cli_file = parse_cli_file_arg(argc, argv);
-    app.init(app_dir, hooks, cli_file);
+    std::vector<std::string> cli_paths = parse_cli_paths(argc, argv);
+    app.init_with_paths(app_dir, hooks, cli_paths);
 
     // Main render loop (VSync 60+ FPS)
     auto last_time = std::chrono::steady_clock::now();
@@ -676,11 +719,11 @@ int main(int argc, char** argv) {
         }
         if (done) break;
 
-        if (!g_pending_drops.empty()) {
-            std::vector<std::string> drops;
-            drops.swap(g_pending_drops);
-            for (const auto& d : drops) {
-                app.on_file_dropped(d);
+        if (!g_pending_drop_batches.empty()) {
+            std::vector<std::vector<std::string>> batches;
+            batches.swap(g_pending_drop_batches);
+            for (const auto& batch : batches) {
+                app.on_paths_dropped(batch);
             }
         }
 

@@ -1445,6 +1445,85 @@ bool ITKDataset::load(const std::string& path, bool force_rebuild, std::string& 
         info_.cache_path = canon_path;
         info_.engine_used = "native_cpp_mmap";
         info_.cache_hit = true;
+        info_.is_json_source = false;
+        info_.is_json_sweep = false;
+        info_.module_sn.clear();
+        info_.chip_id.clear();
+        info_.ring_type.clear();
+        info_.source_json_files.clear();
+        info_.load_time_ms =
+            std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(t1 - t0).count();
+        return true;
+    }
+
+    if (ends_with_ci(canon_path, ".json")) {
+        uint64_t fsize = 0;
+        int64_t mtime_sec = 0;
+        if (!stat_file_meta(canon_path, fsize, mtime_sec)) {
+            err_msg = "Failed to stat JSON file: " + canon_path;
+            return false;
+        }
+
+        const std::string app_dir = detect_app_dir();
+        const std::string cache_dir = resolve_writable_cache_dir(app_dir);
+        if (cache_dir.empty()) {
+            err_msg = "Failed to find a writable cache directory (tried app directory, LOCALAPPDATA, and TEMP).";
+            return false;
+        }
+
+        const std::string stem = build_json_sweep_cache_stem(path_stem(canon_path), {canon_path});
+        const std::string cache_path = path_join(cache_dir, stem + ".itkbin");
+
+        bool cache_hit = false;
+        JsonExtractionMeta jmeta{};
+        if (!force_rebuild && validate_itkbin_file(cache_path, nullptr)) {
+            cache_hit = true;
+            double q_det = 6000.0;
+            bool q_known = false;
+            std::string run_num, ts;
+            detect_charge_and_meta_for_json(canon_path, q_det, q_known,
+                                            jmeta.module_sn, jmeta.chip_id, jmeta.ring_type, run_num, ts);
+            std::ostringstream dname;
+            if (!jmeta.module_sn.empty()) {
+                dname << jmeta.module_sn;
+                if (!jmeta.ring_type.empty()) dname << "_" << jmeta.ring_type;
+                dname << "_";
+            }
+            dname << base_name;
+            jmeta.display_name = dname.str();
+            jmeta.engine_label = "native_cpp_json_mmap";
+            jmeta.source_files = {canon_path};
+        } else {
+            if (loaded_ && info_.cache_path == cache_path) {
+                close();
+            }
+            if (!extract_json_single_to_itkbin(canon_path, cache_path, jmeta, err_msg)) {
+                return false;
+            }
+            cache_hit = false;
+        }
+
+        if (!mmap_itkbin(cache_path, err_msg)) {
+            return false;
+        }
+
+        const auto t1 = std::chrono::steady_clock::now();
+        info_.filename = !jmeta.display_name.empty() ? jmeta.display_name : base_name;
+        info_.source_path = canon_path;
+        info_.cache_path = cache_path;
+        info_.is_json_source = true;
+        info_.is_json_sweep = (info_.n_charges > 1);
+        info_.engine_used = cache_hit
+                                ? (info_.is_json_sweep ? "native_cpp_json_sweep_mmap" : "native_cpp_json_1q_mmap")
+                                : jmeta.engine_label;
+        info_.module_sn = jmeta.module_sn;
+        info_.chip_id = jmeta.chip_id;
+        info_.ring_type = jmeta.ring_type;
+        info_.source_json_files = jmeta.source_files;
+        if (info_.source_json_files.size() != static_cast<size_t>(info_.n_charges)) {
+            info_.source_json_files.assign(static_cast<size_t>(info_.n_charges), canon_path);
+        }
+        info_.cache_hit = cache_hit;
         info_.load_time_ms =
             std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(t1 - t0).count();
         return true;
@@ -1452,12 +1531,13 @@ bool ITKDataset::load(const std::string& path, bool force_rebuild, std::string& 
 
     if (ends_with_ci(canon_path, ".calib")) {
         err_msg = "'.calib' files are 1D ToT-to-Charge lookup tables (LUT), not 400x384 pixel calibration trees. "
-                  "Please open a pixel calibration '.root' file (e.g. pixel_calib_*.root) or '.itkbin' cache.";
+                  "Please open a pixel calibration '.root' file, YARR '.json' ToT map/sweep, or '.itkbin' cache.";
         return false;
     }
 
     if (!ends_with_ci(canon_path, ".root")) {
-        err_msg = "Unsupported file format '" + base_name + "'. Please open a CERN '.root' calibration file or '.itkbin' cache.";
+        err_msg = "Unsupported file format '" + base_name +
+                  "'. Please open a CERN '.root' file, YARR '.json' ToT map/sweep, or '.itkbin' cache.";
         return false;
     }
 
@@ -1508,9 +1588,155 @@ bool ITKDataset::load(const std::string& path, bool force_rebuild, std::string& 
     info_.cache_path = cache_path;
     info_.engine_used = engine_used;
     info_.cache_hit = cache_hit;
+    info_.is_json_source = false;
+    info_.is_json_sweep = false;
+    info_.module_sn.clear();
+    info_.chip_id.clear();
+    info_.ring_type.clear();
+    info_.source_json_files.clear();
     info_.load_time_ms =
         std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(t1 - t0).count();
     return true;
+}
+
+bool ITKDataset::load_json_candidate(const JsonDatasetCandidate& cand, bool force_rebuild, std::string& err_msg) {
+    err_msg.clear();
+    const auto t0 = std::chrono::steady_clock::now();
+
+    if (cand.steps.empty()) {
+        err_msg = "JSON dataset candidate has no scan steps.";
+        return false;
+    }
+    if (cand.steps.size() == 1) {
+        return load(cand.steps[0].json_path, force_rebuild, err_msg);
+    }
+
+    std::vector<JsonScanStep> sorted_steps = cand.steps;
+    std::sort(sorted_steps.begin(), sorted_steps.end(),
+              [](const JsonScanStep& a, const JsonScanStep& b) {
+                  return a.charge_e < b.charge_e;
+              });
+
+    std::vector<std::string> step_paths;
+    step_paths.reserve(sorted_steps.size());
+    for (const auto& st : sorted_steps) step_paths.push_back(st.json_path);
+
+    const std::string app_dir = detect_app_dir();
+    const std::string cache_dir = resolve_writable_cache_dir(app_dir);
+    if (cache_dir.empty()) {
+        err_msg = "Failed to find a writable cache directory (tried app directory, LOCALAPPDATA, and TEMP).";
+        return false;
+    }
+
+    const std::string stem = build_json_sweep_cache_stem(
+        cand.module_sn.empty() ? cand.chip_id : (cand.module_sn + "_" + cand.chip_id),
+        step_paths);
+    const std::string cache_path = path_join(cache_dir, stem + ".itkbin");
+
+    bool cache_hit = false;
+    JsonExtractionMeta jmeta{};
+    if (!force_rebuild && validate_itkbin_file(cache_path, nullptr)) {
+        cache_hit = true;
+        std::ostringstream dname;
+        if (!cand.module_sn.empty()) {
+            dname << cand.module_sn;
+            if (!cand.ring_type.empty()) dname << "_" << cand.ring_type;
+            dname << "_";
+        }
+        dname << (cand.chip_id.empty() ? "json_sweep" : cand.chip_id)
+              << "_sweep_" << sorted_steps.size() << "Q.json";
+        jmeta.display_name = dname.str();
+        jmeta.engine_label = "native_cpp_json_sweep_mmap";
+        jmeta.module_sn = cand.module_sn;
+        jmeta.chip_id = cand.chip_id;
+        jmeta.ring_type = cand.ring_type;
+        jmeta.is_sweep = true;
+        jmeta.source_files = step_paths;
+    } else {
+        if (loaded_ && info_.cache_path == cache_path) {
+            close();
+        }
+        if (!extract_json_sweep_to_itkbin(sorted_steps, cache_path,
+                                          cand.module_sn, cand.chip_id, cand.ring_type,
+                                          jmeta, err_msg)) {
+            return false;
+        }
+        cache_hit = false;
+    }
+
+    if (!mmap_itkbin(cache_path, err_msg)) {
+        return false;
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    info_.filename = jmeta.display_name;
+    info_.source_path = !cand.steps.empty() ? cand.steps[0].scan_dir : "";
+    info_.cache_path = cache_path;
+    info_.engine_used = jmeta.engine_label;
+    info_.cache_hit = cache_hit;
+    info_.is_json_source = true;
+    info_.is_json_sweep = (info_.n_charges > 1);
+    info_.module_sn = cand.module_sn;
+    info_.chip_id = cand.chip_id;
+    info_.ring_type = cand.ring_type;
+    info_.source_json_files = jmeta.source_files;
+    info_.load_time_ms =
+        std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(t1 - t0).count();
+    return true;
+}
+
+bool ITKDataset::load_json_files(const std::vector<std::string>& json_paths, bool force_rebuild, std::string& err_msg) {
+    err_msg.clear();
+    if (json_paths.empty()) {
+        err_msg = "No JSON files provided.";
+        return false;
+    }
+    if (json_paths.size() == 1) {
+        return load(json_paths[0], force_rebuild, err_msg);
+    }
+
+    JsonDatasetCandidate cand{};
+    int idx = 0;
+    for (const auto& p : json_paths) {
+        if (!file_exists(p)) continue;
+        const std::string canon = canonical_path_str(p);
+        double q = 6000.0;
+        bool q_known = false;
+        std::string mod_sn, chip_id, ring, run_num, ts;
+        detect_charge_and_meta_for_json(canon, q, q_known, mod_sn, chip_id, ring, run_num, ts);
+        if (!q_known) {
+            q = static_cast<double>((idx + 1) * 1000);
+        }
+        if (cand.module_sn.empty() && !mod_sn.empty()) cand.module_sn = mod_sn;
+        if (cand.chip_id.empty() && !chip_id.empty()) cand.chip_id = chip_id;
+        if (cand.ring_type.empty() && !ring.empty()) cand.ring_type = ring;
+
+        JsonScanStep st{};
+        st.charge_e = q;
+        st.charge_known = q_known;
+        st.json_path = canon;
+        st.scan_dir = path_dirname(canon);
+        st.run_number = run_num;
+        st.timestamp = ts;
+        cand.steps.push_back(std::move(st));
+        ++idx;
+    }
+    if (cand.steps.empty()) {
+        err_msg = "None of the selected JSON files exist on disk.";
+        return false;
+    }
+
+    std::sort(cand.steps.begin(), cand.steps.end(),
+              [](const JsonScanStep& a, const JsonScanStep& b) {
+                  if (std::fabs(a.charge_e - b.charge_e) > 1e-3) return a.charge_e < b.charge_e;
+                  return a.json_path < b.json_path;
+              });
+    for (size_t i = 1; i < cand.steps.size(); ++i) {
+        if (std::fabs(cand.steps[i].charge_e - cand.steps[i - 1].charge_e) <= 1e-3) {
+            cand.steps[i].charge_e = cand.steps[i - 1].charge_e + 1.0;
+        }
+    }
+    return load_json_candidate(cand, force_rebuild, err_msg);
 }
 
 // ============================================================================

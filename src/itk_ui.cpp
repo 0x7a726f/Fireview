@@ -230,6 +230,14 @@ void MasterboardApp::pop_mono_font() const {
 void MasterboardApp::init(const std::string& app_dir,
                           const PlatformHooks& hooks,
                           const std::string& initial_file) {
+    std::vector<std::string> paths;
+    if (!initial_file.empty()) paths.push_back(initial_file);
+    init_with_paths(app_dir, hooks, paths);
+}
+
+void MasterboardApp::init_with_paths(const std::string& app_dir,
+                                     const PlatformHooks& hooks,
+                                     const std::vector<std::string>& initial_paths) {
     app_dir_ = app_dir;
     hooks_ = hooks;
     apply_theme(true);
@@ -250,16 +258,12 @@ void MasterboardApp::init(const std::string& app_dir,
 
     discovered_files_ = ITKDataset::discover_root_files(app_dir_);
 
-    // Choose initial file: CLI arg > first discovered file
-    std::string to_load = initial_file;
-    if (to_load.empty() && !discovered_files_.empty()) {
-        to_load = discovered_files_.front();
-    }
-
-    if (!to_load.empty()) {
-        load_file(to_load, false);
+    if (!initial_paths.empty()) {
+        on_paths_dropped(initial_paths);
+    } else if (!discovered_files_.empty()) {
+        load_file(discovered_files_.front(), false);
     } else {
-        set_status("No calibration file loaded. Use File -> Open or drag a .root / .itkbin file into the window.", false);
+        set_status("No calibration file loaded. Open or drop .root, .json (1Q or sweep), .itkbin, or a scan folder.", false);
     }
 }
 
@@ -635,6 +639,79 @@ void MasterboardApp::init_default_charges_and_regions() {
     mark_all_dirty();
 }
 
+void MasterboardApp::finalize_dataset_load(const std::string& track_path, bool check_sibling_sweep) {
+    filtered_dead_indices_.clear();
+    dead_per_col_.clear();
+    dead_per_row_.clear();
+    cached_wc_charges_.clear();
+
+    selected_file_idx_ = -1;
+    if (!track_path.empty()) {
+        for (int i = 0; i < static_cast<int>(discovered_files_.size()); ++i) {
+            if (discovered_files_[i] == track_path) {
+                selected_file_idx_ = i;
+                break;
+            }
+        }
+        if (selected_file_idx_ < 0) {
+            discovered_files_.insert(discovered_files_.begin(), track_path);
+            selected_file_idx_ = 0;
+        }
+    }
+
+    const auto& info = dataset_.info();
+    has_sibling_sweep_ = false;
+    sibling_sweep_cand_ = JsonDatasetCandidate{};
+    if (check_sibling_sweep && info.is_json_source && !info.is_json_sweep && !info.source_path.empty()) {
+        JsonDatasetCandidate sw;
+        if (detect_sibling_sweep_for_json(info.source_path, sw) && sw.steps.size() > 1) {
+            has_sibling_sweep_ = true;
+            sibling_sweep_cand_ = std::move(sw);
+        }
+    }
+
+    if (hooks_.set_window_title) {
+        hooks_.set_window_title("Fireview - " + info.filename);
+    }
+    if (hooks_.gpu_upload_dataset) {
+        gpu_active_ = hooks_.gpu_upload_dataset(dataset_);
+    } else {
+        gpu_active_ = false;
+    }
+
+    init_default_charges_and_regions();
+    ++plot_reset_gen_;
+    ++hist_scale_gen_;
+    ++diff_scale_gen_;
+    last_hist_q_ = -1;
+    last_prof_q_ = -1;
+
+    // Immediately populate caches so any UI rendered later in the same frame sees consistent data
+    sync_state_if_needed();
+
+    char buf[320];
+    if (info.is_json_source) {
+        if (info.is_json_sweep) {
+            std::snprintf(buf, sizeof(buf), "Loaded JSON Sweep %s (%d Q steps, %d dead px) in %.1f ms",
+                          info.filename.c_str(), info.n_charges, info.total_dead_pixels, info.load_time_ms);
+        } else if (has_sibling_sweep_) {
+            std::snprintf(buf, sizeof(buf), "Loaded JSON 1Q %s @ %s (%d dead px) | %zu-Q sibling sweep available!",
+                          info.filename.c_str(),
+                          format_charge(info.charges.empty() ? 0.0 : info.charges[0]).c_str(),
+                          info.total_dead_pixels, sibling_sweep_cand_.steps.size());
+        } else {
+            std::snprintf(buf, sizeof(buf), "Loaded JSON 1Q %s @ %s (%d dead px) in %.1f ms",
+                          info.filename.c_str(),
+                          format_charge(info.charges.empty() ? 0.0 : info.charges[0]).c_str(),
+                          info.total_dead_pixels, info.load_time_ms);
+        }
+    } else {
+        std::snprintf(buf, sizeof(buf), "Loaded %s (%d Q steps, %d always-dead px) in %.1f ms",
+                      info.filename.c_str(), info.n_charges, info.total_dead_pixels, info.load_time_ms);
+    }
+    set_status(buf, false);
+}
+
 bool MasterboardApp::load_file(const std::string& path, bool force_rebuild) {
     wait_for_pub_export();
     std::string err;
@@ -655,53 +732,129 @@ bool MasterboardApp::load_file(const std::string& path, bool force_rebuild) {
         return false;
     }
 
-    // Clear stale per-dataset caches immediately to prevent any mid-frame OOB access
-    filtered_dead_indices_.clear();
-    dead_per_col_.clear();
-    dead_per_row_.clear();
-    cached_wc_charges_.clear();
-
-    selected_file_idx_ = -1;
-    for (int i = 0; i < static_cast<int>(discovered_files_.size()); ++i) {
-        if (discovered_files_[i] == path) {
-            selected_file_idx_ = i;
-            break;
-        }
-    }
-    if (selected_file_idx_ < 0) {
-        discovered_files_.insert(discovered_files_.begin(), path);
-        selected_file_idx_ = 0;
-    }
-
-    const auto& info = dataset_.info();
-    if (hooks_.set_window_title) {
-        hooks_.set_window_title("Fireview - " + info.filename);
-    }
-    if (hooks_.gpu_upload_dataset) {
-        gpu_active_ = hooks_.gpu_upload_dataset(dataset_);
-    } else {
-        gpu_active_ = false;
-    }
-
-    init_default_charges_and_regions();
-    ++plot_reset_gen_;
-    ++hist_scale_gen_;
-    ++diff_scale_gen_;
-    last_hist_q_ = -1;
-    last_prof_q_ = -1;
-
-    // Immediately populate caches so any UI rendered later in the same frame sees consistent data
-    sync_state_if_needed();
-
-    char buf[256];
-    std::snprintf(buf, sizeof(buf), "Loaded %s (%d Q steps, %d always-dead px) in %.1f ms",
-                  info.filename.c_str(), info.n_charges, info.total_dead_pixels, info.load_time_ms);
-    set_status(buf, false);
+    finalize_dataset_load(path, true);
     return true;
 }
 
+bool MasterboardApp::load_json_candidate(const JsonDatasetCandidate& cand, bool force_rebuild) {
+    wait_for_pub_export();
+    std::string err;
+    if (!dataset_.load_json_candidate(cand, force_rebuild, err)) {
+        if (!dataset_.is_loaded()) {
+            selected_file_idx_ = -1;
+            gpu_active_ = false;
+            chip_tex_id_ = (ImTextureID)0;
+            filtered_dead_indices_.clear();
+            dead_per_col_.clear();
+            dead_per_row_.clear();
+            cached_wc_charges_.clear();
+            if (hooks_.gpu_release_dataset) {
+                hooks_.gpu_release_dataset();
+            }
+        }
+        set_status("JSON sweep load error (" + cand.display_label + "): " + err, true);
+        return false;
+    }
+
+    const bool check_sib = (cand.steps.size() == 1);
+    finalize_dataset_load(cand.steps.size() == 1 ? cand.steps[0].json_path : "", check_sib);
+    return true;
+}
+
+bool MasterboardApp::load_json_files(const std::vector<std::string>& paths, bool force_rebuild) {
+    if (paths.empty()) return false;
+    if (paths.size() == 1) return load_file(paths[0], force_rebuild);
+
+    wait_for_pub_export();
+    std::string err;
+    if (!dataset_.load_json_files(paths, force_rebuild, err)) {
+        if (!dataset_.is_loaded()) {
+            selected_file_idx_ = -1;
+            gpu_active_ = false;
+            chip_tex_id_ = (ImTextureID)0;
+            filtered_dead_indices_.clear();
+            dead_per_col_.clear();
+            dead_per_row_.clear();
+            cached_wc_charges_.clear();
+            if (hooks_.gpu_release_dataset) {
+                hooks_.gpu_release_dataset();
+            }
+        }
+        set_status("Multi-JSON load error: " + err, true);
+        return false;
+    }
+    finalize_dataset_load("", false);
+    return true;
+}
+
+void MasterboardApp::open_json_directory(const std::string& dir_path) {
+    if (dir_path.empty()) return;
+    auto cands = scan_directory_for_json_datasets(dir_path);
+    if (cands.empty()) {
+        set_status("No YARR MeanTotMap / Histo2d JSON files found in: " + basename_only(dir_path), true);
+        return;
+    }
+    json_picker_dir_ = dir_path;
+    json_picker_candidates_ = std::move(cands);
+    json_picker_filter_buf_[0] = '\0';
+    json_picker_selected_idx_ = 0;
+
+    if (json_picker_candidates_.size() == 1) {
+        load_json_candidate(json_picker_candidates_[0], false);
+    } else {
+        json_picker_request_open_ = true;
+        char msg[192];
+        std::snprintf(msg, sizeof(msg), "Found %zu chip datasets in %s — select one to load.",
+                      json_picker_candidates_.size(), basename_only(dir_path).c_str());
+        set_status(msg, false);
+    }
+}
+
 void MasterboardApp::on_file_dropped(const std::string& path) {
-    load_file(path, false);
+    on_paths_dropped({path});
+}
+
+void MasterboardApp::on_paths_dropped(const std::vector<std::string>& paths) {
+    if (paths.empty()) return;
+
+    auto is_dir = [](const std::string& p) -> bool {
+        std::error_code ec;
+#ifdef _WIN32
+        return std::filesystem::is_directory(std::filesystem::path(utf8_to_wide_path(p)), ec);
+#else
+        return std::filesystem::is_directory(std::filesystem::path(p), ec);
+#endif
+    };
+    auto is_json = [](const std::string& p) -> bool {
+        if (p.size() < 5) return false;
+        std::string ext = p.substr(p.size() - 5);
+        for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return ext == ".json";
+    };
+
+    if (paths.size() == 1) {
+        if (is_dir(paths[0])) {
+            open_json_directory(paths[0]);
+        } else {
+            load_file(paths[0], false);
+        }
+        return;
+    }
+
+    // Multiple dropped/selected paths: collect all JSON files and assemble a sweep
+    std::vector<std::string> jsons;
+    for (const auto& p : paths) {
+        if (is_dir(p)) {
+            open_json_directory(p);
+            return;
+        }
+        if (is_json(p)) jsons.push_back(p);
+    }
+    if (jsons.size() > 1) {
+        load_json_files(jsons, false);
+    } else {
+        load_file(paths[0], false);
+    }
 }
 
 void MasterboardApp::add_region(const std::string& name, int c0, int c1, int r0, int r1, const float col[4]) {
@@ -857,11 +1010,151 @@ void MasterboardApp::apply_preset_quadrants() {
 }
 
 void MasterboardApp::open_file_via_dialog() {
+    if (pub_export_running_.load()) return;
+    if (hooks_.open_files_dialog) {
+        auto chosen = hooks_.open_files_dialog();
+        if (!chosen.empty()) {
+            on_paths_dropped(chosen);
+        }
+        return;
+    }
     if (hooks_.open_root_dialog) {
         std::string chosen = hooks_.open_root_dialog();
         if (!chosen.empty()) {
             load_file(chosen, false);
         }
+    }
+}
+
+void MasterboardApp::open_json_folder_via_dialog() {
+    if (pub_export_running_.load()) return;
+    const std::string init_dir = !json_picker_dir_.empty() ? json_picker_dir_ : app_dir_;
+    if (hooks_.open_json_folder_dialog) {
+        std::string chosen = hooks_.open_json_folder_dialog(init_dir);
+        if (!chosen.empty()) {
+            open_json_directory(chosen);
+        }
+    } else if (hooks_.pick_folder_dialog) {
+        std::string chosen = hooks_.pick_folder_dialog(init_dir);
+        if (!chosen.empty()) {
+            open_json_directory(chosen);
+        }
+    }
+}
+
+void MasterboardApp::render_json_picker_modal() {
+    if (json_picker_request_open_) {
+        ImGui::OpenPopup("YARR JSON Dataset Picker");
+        json_picker_request_open_ = false;
+        json_picker_open_ = true;
+    }
+
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(760.0f * dpi_scale_, 470.0f * dpi_scale_), ImGuiCond_Appearing);
+
+    if (ImGui::BeginPopupModal("YARR JSON Dataset Picker", &json_picker_open_, ImGuiWindowFlags_NoCollapse)) {
+        ImGui::TextDisabled("Folder: %s", json_picker_dir_.c_str());
+        ImGui::SetNextItemWidth(280.0f * dpi_scale_);
+        ImGui::InputTextWithHint("##JsonFilter", "Filter by module, chip ID, ring (R0 / R0.5)...",
+                                 json_picker_filter_buf_, sizeof(json_picker_filter_buf_));
+        ImGui::SameLine();
+        ImGui::TextDisabled("%zu chip dataset(s)", json_picker_candidates_.size());
+        ImGui::Separator();
+
+        std::string flt = json_picker_filter_buf_;
+        for (char& c : flt) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+        const ImVec4 sweep_col = dark_mode_ ? ImVec4(0.36f, 0.78f, 0.54f, 1.0f) : ImVec4(0.08f, 0.50f, 0.25f, 1.0f);
+        const ImVec4 oneq_col  = dark_mode_ ? ImVec4(0.60f, 0.75f, 0.92f, 1.0f) : ImVec4(0.11f, 0.37f, 0.62f, 1.0f);
+
+        int to_load_idx = -1;
+        bool selected_visible = false;
+        const bool export_busy = pub_export_running_.load();
+        push_mono_font();
+        const float tbl_h = (std::max)(180.0f * dpi_scale_, ImGui::GetContentRegionAvail().y - 38.0f * dpi_scale_);
+        if (ImGui::BeginTable("##JsonCandTbl", 6,
+                              ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                              ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable |
+                              ImGuiTableFlags_SizingStretchProp,
+                              ImVec2(0.0f, tbl_h))) {
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableSetupColumn("Mode",    ImGuiTableColumnFlags_WidthFixed, 68.0f * dpi_scale_);
+            ImGui::TableSetupColumn("Module",  ImGuiTableColumnFlags_WidthStretch, 1.2f);
+            ImGui::TableSetupColumn("Ring",    ImGuiTableColumnFlags_WidthFixed, 48.0f * dpi_scale_);
+            ImGui::TableSetupColumn("Chip ID", ImGuiTableColumnFlags_WidthFixed, 82.0f * dpi_scale_);
+            ImGui::TableSetupColumn("Steps",   ImGuiTableColumnFlags_WidthFixed, 54.0f * dpi_scale_);
+            ImGui::TableSetupColumn("Charge Range", ImGuiTableColumnFlags_WidthStretch, 1.4f);
+            ImGui::TableHeadersRow();
+
+            for (int i = 0; i < static_cast<int>(json_picker_candidates_.size()); ++i) {
+                const auto& c = json_picker_candidates_[i];
+                if (!flt.empty()) {
+                    std::string hay = c.display_label + " " + c.module_sn + " " + c.chip_id + " " + c.ring_type;
+                    for (char& ch : hay) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    if (hay.find(flt) == std::string::npos) continue;
+                }
+
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                const bool sel = (i == json_picker_selected_idx_);
+                if (sel) selected_visible = true;
+                char row_id[48];
+                std::snprintf(row_id, sizeof(row_id), "%s##jc%d", c.is_sweep() ? "SWEEP" : "1-Q", i);
+                ImGui::PushStyleColor(ImGuiCol_Text, c.is_sweep() ? sweep_col : oneq_col);
+                if (ImGui::Selectable(row_id, sel, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick)) {
+                    json_picker_selected_idx_ = i;
+                    selected_visible = true;
+                    if (!export_busy && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                        to_load_idx = i;
+                    }
+                }
+                ImGui::PopStyleColor();
+
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(c.module_sn.empty() ? "(Standalone)" : c.module_sn.c_str());
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(c.ring_type.empty() ? "--" : c.ring_type.c_str());
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(c.chip_id.c_str());
+                ImGui::TableNextColumn();
+                ImGui::Text("%zu", c.steps.size());
+                ImGui::TableNextColumn();
+                if (c.steps.size() == 1) {
+                    ImGui::Text("%s", format_charge(c.steps[0].charge_e).c_str());
+                } else if (!c.steps.empty()) {
+                    ImGui::Text("%s .. %s",
+                                format_charge(c.steps.front().charge_e).c_str(),
+                                format_charge(c.steps.back().charge_e).c_str());
+                }
+            }
+            ImGui::EndTable();
+        }
+        pop_mono_font();
+
+        ImGui::Spacing();
+        const bool can_load = (selected_visible &&
+                               json_picker_selected_idx_ >= 0 &&
+                               json_picker_selected_idx_ < static_cast<int>(json_picker_candidates_.size()) &&
+                               !export_busy);
+        ImGui::BeginDisabled(!can_load);
+        if (ImGui::Button("Load Selected Dataset", ImVec2(170.0f * dpi_scale_, 0.0f))) {
+            to_load_idx = json_picker_selected_idx_;
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Close", ImVec2(90.0f * dpi_scale_, 0.0f))) {
+            json_picker_open_ = false;
+            ImGui::CloseCurrentPopup();
+        }
+
+        if (to_load_idx >= 0 && to_load_idx < static_cast<int>(json_picker_candidates_.size())) {
+            const JsonDatasetCandidate chosen = json_picker_candidates_[to_load_idx];
+            json_picker_open_ = false;
+            ImGui::CloseCurrentPopup();
+            load_json_candidate(chosen, false);
+        }
+        ImGui::EndPopup();
     }
 }
 
@@ -923,9 +1216,10 @@ void MasterboardApp::export_dead_pixels_csv() {
 void MasterboardApp::handle_global_shortcuts() {
     const ImGuiIO& io = ImGui::GetIO();
 
-    // Ctrl+O: Open file dialog (safe even when not typing)
+    // Ctrl+O / Ctrl+Shift+O: Open file or JSON sweep folder dialog (safe even when not typing)
     if (io.KeyCtrl && !io.WantTextInput && ImGui::IsKeyPressed(ImGuiKey_O, false)) {
-        open_file_via_dialog();
+        if (io.KeyShift) open_json_folder_via_dialog();
+        else open_file_via_dialog();
         return;
     }
 
@@ -1441,6 +1735,8 @@ void MasterboardApp::render_frame(float dt_sec) {
     // Full-width 24px Bottom Status Bar
     render_status_bar();
 
+    render_json_picker_modal();
+
     ImGui::End();
 }
 
@@ -1451,8 +1747,16 @@ float MasterboardApp::render_main_menu_bar() {
 
         if (ImGui::BeginMenu("File")) {
             const bool export_busy = pub_export_running_.load();
-            if (ImGui::MenuItem("Open .root / .itkbin...", "Ctrl+O", false, !export_busy)) {
+            if (ImGui::MenuItem("Open .root / .json / .itkbin...", "Ctrl+O", false, !export_busy)) {
                 open_file_via_dialog();
+            }
+            if (ImGui::MenuItem("Open JSON Sweep / Module Folder...", "Ctrl+Shift+O", false, !export_busy)) {
+                open_json_folder_via_dialog();
+            }
+            if (!json_picker_candidates_.empty()) {
+                if (ImGui::MenuItem("Browse Folder Chips...", nullptr, false, !export_busy)) {
+                    json_picker_request_open_ = true;
+                }
             }
             if (ImGui::BeginMenu("Detected Files", !discovered_files_.empty() && !export_busy)) {
                 for (int i = 0; i < static_cast<int>(discovered_files_.size()); ++i) {
@@ -1593,12 +1897,16 @@ void MasterboardApp::render_toolbar() {
                       ImGuiWindowFlags_HorizontalScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     ImGui::PopStyleVar();
 
-    // File selector combo + Open...
-    ImGui::SetNextItemWidth(180.0f * dpi_scale_);
-    std::string preview_name = (selected_file_idx_ >= 0 && selected_file_idx_ < static_cast<int>(discovered_files_.size()))
-                                   ? basename_only(discovered_files_[selected_file_idx_])
-                                   : "(No file loaded)";
+    // File selector combo + Open... + Folder...
+    ImGui::SetNextItemWidth(175.0f * dpi_scale_);
+    std::string preview_name = dataset_.is_loaded()
+                                   ? dataset_.info().filename
+                                   : ((selected_file_idx_ >= 0 && selected_file_idx_ < static_cast<int>(discovered_files_.size()))
+                                          ? basename_only(discovered_files_[selected_file_idx_])
+                                          : "(No file loaded)");
     const bool export_busy = pub_export_running_.load();
+    const ImVec4 active_accent = dark_mode_ ? ImVec4(0.176f, 0.427f, 0.639f, 1.0f)
+                                            : ImVec4(0.106f, 0.369f, 0.620f, 1.0f);
     ImGui::BeginDisabled(export_busy);
     if (ImGui::BeginCombo("##FileCombo", preview_name.c_str())) {
         for (int i = 0; i < static_cast<int>(discovered_files_.size()); ++i) {
@@ -1616,6 +1924,39 @@ void MasterboardApp::render_toolbar() {
     if (ImGui::Button("Open...")) {
         open_file_via_dialog();
     }
+    draw_help_tooltip("Open a .root, .json (1-energy or multi-select sweep), or .itkbin file (Ctrl+O).");
+
+    ImGui::SameLine(0.0f, 3.0f);
+    if (ImGui::Button("Folder...")) {
+        open_json_folder_via_dialog();
+    }
+    draw_help_tooltip("Scan a YARR JSON sweep or production module folder (Ctrl+Shift+O).");
+
+    if (!json_picker_candidates_.empty()) {
+        ImGui::SameLine(0.0f, 3.0f);
+        if (ImGui::Button("Chips...")) {
+            json_picker_request_open_ = true;
+        }
+        draw_help_tooltip("Switch between discovered chips in the active JSON folder.");
+    }
+
+    if (has_sibling_sweep_) {
+        ImGui::SameLine(0.0f, 4.0f);
+        ImGui::PushStyleColor(ImGuiCol_Button, active_accent);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+        char sw_btn[64];
+        std::snprintf(sw_btn, sizeof(sw_btn), "Load %zu-Q Sweep", sibling_sweep_cand_.steps.size());
+        if (ImGui::Button(sw_btn)) {
+            JsonDatasetCandidate sw_copy = sibling_sweep_cand_;
+            ImGui::PopStyleColor(2);
+            ImGui::EndDisabled();
+            load_json_candidate(sw_copy, false);
+            ImGui::EndChild();
+            return;
+        }
+        ImGui::PopStyleColor(2);
+        draw_help_tooltip("Sibling *_std_totscan folders detected for this chip — click to load full multi-energy sweep.");
+    }
     ImGui::EndDisabled();
 
     if (!dataset_.is_loaded() || dataset_.info().n_charges <= 0) {
@@ -1631,71 +1972,76 @@ void MasterboardApp::render_toolbar() {
     ImGui::TextDisabled("|");
     ImGui::SameLine();
 
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("Q:");
-    ImGui::SameLine(0.0f, 4.0f);
+    if (info.n_charges == 1) {
+        push_mono_font();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(active_accent, "Single Q: %s", format_charge(cur_q).c_str());
+        pop_mono_font();
+        draw_help_tooltip("Single-energy 2D ToT map (1 injected charge point). Open a sweep folder or select multiple JSONs for multi-Q curves.");
+    } else {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Q:");
+        ImGui::SameLine(0.0f, 4.0f);
 
-    if (ImGui::Button("<##QPrev")) {
-        charge_idx_ = (std::max)(0, charge_idx_ - 1);
-        auto_sweep_ = false;
-        mark_charge_dirty();
-    }
-    ImGui::SameLine(0.0f, 2.0f);
-
-    char q_fmt[64];
-    std::snprintf(q_fmt, sizeof(q_fmt), "%d/%d  %s",
-                  charge_idx_ + 1, info.n_charges, format_charge(cur_q).c_str());
-    push_mono_font();
-    ImGui::SetNextItemWidth(168.0f * dpi_scale_);
-    if (ImGui::SliderInt("##ChargeSlider", &charge_idx_, 0, max_q_idx, q_fmt, ImGuiSliderFlags_AlwaysClamp)) {
-        auto_sweep_ = false;
-        mark_charge_dirty();
-    }
-    pop_mono_font();
-    ImGui::SameLine(0.0f, 2.0f);
-
-    if (ImGui::Button(">##QNext")) {
-        charge_idx_ = (std::min)(max_q_idx, charge_idx_ + 1);
-        auto_sweep_ = false;
-        mark_charge_dirty();
-    }
-    ImGui::SameLine(0.0f, 4.0f);
-
-    const ImVec4 active_accent = dark_mode_ ? ImVec4(0.176f, 0.427f, 0.639f, 1.0f)
-                                            : ImVec4(0.106f, 0.369f, 0.620f, 1.0f);
-
-    if (auto_sweep_) {
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.68f, 0.22f, 0.22f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
-    }
-    if (ImGui::Button(auto_sweep_ ? "Stop" : "Sweep")) {
-        auto_sweep_ = !auto_sweep_;
-        sweep_accum_ = 0.0f;
-    }
-    if (auto_sweep_) {
-        ImGui::PopStyleColor(2);
-    }
-    draw_help_tooltip("Step continuously through all injected charge levels.");
-
-    ImGui::SameLine(0.0f, 6.0f);
-    struct QuickJump { const char* label; double q; };
-    static const QuickJump jumps[] = {
-        {"1.5k", 1500.0}, {"6k", 6000.0}, {"15k", 15000.0}, {"30k", 30000.0}
-    };
-    for (const auto& j : jumps) {
-        int jidx = find_nearest_charge_idx(j.q);
-        bool active = (jidx == charge_idx_);
-        if (active) {
-            ImGui::PushStyleColor(ImGuiCol_Button, active_accent);
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
-        }
-        if (ImGui::SmallButton(j.label)) {
-            charge_idx_ = jidx;
+        if (ImGui::Button("<##QPrev")) {
+            charge_idx_ = (std::max)(0, charge_idx_ - 1);
             auto_sweep_ = false;
             mark_charge_dirty();
         }
-        if (active) ImGui::PopStyleColor(2);
-        ImGui::SameLine(0.0f, 3.0f);
+        ImGui::SameLine(0.0f, 2.0f);
+
+        char q_fmt[64];
+        std::snprintf(q_fmt, sizeof(q_fmt), "%d/%d  %s",
+                      charge_idx_ + 1, info.n_charges, format_charge(cur_q).c_str());
+        push_mono_font();
+        ImGui::SetNextItemWidth(168.0f * dpi_scale_);
+        if (ImGui::SliderInt("##ChargeSlider", &charge_idx_, 0, max_q_idx, q_fmt, ImGuiSliderFlags_AlwaysClamp)) {
+            auto_sweep_ = false;
+            mark_charge_dirty();
+        }
+        pop_mono_font();
+        ImGui::SameLine(0.0f, 2.0f);
+
+        if (ImGui::Button(">##QNext")) {
+            charge_idx_ = (std::min)(max_q_idx, charge_idx_ + 1);
+            auto_sweep_ = false;
+            mark_charge_dirty();
+        }
+        ImGui::SameLine(0.0f, 4.0f);
+
+        if (auto_sweep_) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.68f, 0.22f, 0.22f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+        }
+        if (ImGui::Button(auto_sweep_ ? "Stop" : "Sweep")) {
+            auto_sweep_ = !auto_sweep_;
+            sweep_accum_ = 0.0f;
+        }
+        if (auto_sweep_) {
+            ImGui::PopStyleColor(2);
+        }
+        draw_help_tooltip("Step continuously through all injected charge levels.");
+
+        ImGui::SameLine(0.0f, 6.0f);
+        struct QuickJump { const char* label; double q; };
+        static const QuickJump jumps[] = {
+            {"1.5k", 1500.0}, {"6k", 6000.0}, {"15k", 15000.0}, {"30k", 30000.0}
+        };
+        for (const auto& j : jumps) {
+            int jidx = find_nearest_charge_idx(j.q);
+            bool active = (jidx == charge_idx_);
+            if (active) {
+                ImGui::PushStyleColor(ImGuiCol_Button, active_accent);
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+            }
+            if (ImGui::SmallButton(j.label)) {
+                charge_idx_ = jidx;
+                auto_sweep_ = false;
+                mark_charge_dirty();
+            }
+            if (active) ImGui::PopStyleColor(2);
+            ImGui::SameLine(0.0f, 3.0f);
+        }
     }
 
     ImGui::TextDisabled("|");
@@ -1742,8 +2088,12 @@ void MasterboardApp::render_left_chip_panel(float panel_width, float panel_heigh
             ImGui::PopStyleColor();
         }
         ImGui::Spacing();
-        if (ImGui::Button("Open .root / .itkbin File...")) {
+        if (ImGui::Button("Open .root / .json / .itkbin...")) {
             open_file_via_dialog();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Open JSON Sweep Folder...")) {
+            open_json_folder_via_dialog();
         }
         ImGui::EndChild();
         return;
@@ -2685,13 +3035,16 @@ void MasterboardApp::render_status_bar() {
                         : (dark_mode_ ? ImVec4(0.65f, 0.78f, 0.90f, 1.0f) : ImVec4(0.11f, 0.37f, 0.62f, 1.0f));
     } else if (dataset_.is_loaded()) {
         const auto& info = dataset_.info();
-        char rbuf[220];
+        const char* fmt_tag = info.is_json_source
+                                  ? (info.is_json_sweep ? "[JSON Sweep]" : "[JSON 1Q]")
+                                  : "[ROOT]";
+        char rbuf[240];
         if (gpu_active_ && !hooks_.gpu_label.empty()) {
-            std::snprintf(rbuf, sizeof(rbuf), "%s | DX11 (%.2f ms) | Load %.1f ms",
-                          info.filename.c_str(), last_gpu_ms_, info.load_time_ms);
+            std::snprintf(rbuf, sizeof(rbuf), "%s %s | DX11 (%.2f ms) | Load %.1f ms",
+                          fmt_tag, info.filename.c_str(), last_gpu_ms_, info.load_time_ms);
         } else {
-            std::snprintf(rbuf, sizeof(rbuf), "%s | %s (%.1f ms)",
-                          info.filename.c_str(), info.engine_used.c_str(), info.load_time_ms);
+            std::snprintf(rbuf, sizeof(rbuf), "%s %s | %s (%.1f ms)",
+                          fmt_tag, info.filename.c_str(), info.engine_used.c_str(), info.load_time_ms);
         }
         right_txt = rbuf;
     } else {
@@ -2933,9 +3286,12 @@ void MasterboardApp::render_tab_regions_compare() {
     ImGui::SameLine();
 
     const double preset_qs[] = {1500.0, 3000.0, 6000.0, 9000.0, 15000.0, 30000.0};
+    std::vector<int> shown_qidx;
     for (int pi = 0; pi < 6; ++pi) {
         const double pq = preset_qs[pi];
         int qidx = find_nearest_charge_idx(pq);
+        if (std::find(shown_qidx.begin(), shown_qidx.end(), qidx) != shown_qidx.end()) continue;
+        shown_qidx.push_back(qidx);
         auto it = std::find(selected_charges_.begin(), selected_charges_.end(), qidx);
         bool selected = (it != selected_charges_.end());
         if (selected) {
@@ -2971,9 +3327,11 @@ void MasterboardApp::render_tab_regions_compare() {
 
     const bool reset_tab0 = (applied_plot_gen_[0] != plot_reset_gen_);
     const ImPlotCond plot_cond = reset_tab0 ? ImPlotCond_Always : ImPlotCond_Once;
-    const double q_max_axis = (!info.charges.empty() && info.charges.back() > 0.0)
-                                  ? (info.charges.back() * 1.03)
-                                  : 34000.0;
+    const double q_max_axis = (info.n_charges == 1 && !info.charges.empty())
+                                  ? (std::max)(12000.0, info.charges.back() * 1.5)
+                                  : ((!info.charges.empty() && info.charges.back() > 0.0)
+                                         ? (info.charges.back() * 1.03)
+                                         : 34000.0);
 
     // ---- ImPlot 1: Mean ToT vs Injected Charge (Empirical) ----
     ImGui::Checkbox("+/-1 sigma (RMS) band", &show_sigma_band_);
@@ -3053,10 +3411,24 @@ void MasterboardApp::render_tab_regions_compare() {
             lspec.LineColor = col;
             lspec.LineWeight = 1.8f;
             lspec.Marker = ImPlotMarker_Circle;
-            lspec.MarkerSize = 2.8f;
+            lspec.MarkerSize = (n == 1) ? 6.0f : 2.8f;
             lspec.Flags = ImPlotLineFlags_None;
             std::string lid = rr.region.name + "##reg" + std::to_string(rr.region.id);
-            ImPlot::PlotLine(lid.c_str(), xs.data(), ys.data(), n, lspec);
+            if (n == 1 && rr.full_curve[0].has_value) {
+                if (show_sigma_band_ && rr.full_curve[0].std_dev > 0.0) {
+                    double sd = rr.full_curve[0].std_dev;
+                    ImPlotSpec espec;
+                    espec.LineColor = col;
+                    espec.LineWeight = 1.6f;
+                    espec.Flags = ImPlotItemFlags_NoLegend;
+                    std::string eid = "##eb" + std::to_string(rr.region.id);
+                    ImPlot::PlotErrorBars(eid.c_str(), xs.data(), ys.data(), &sd, 1, espec);
+                }
+                lspec.MarkerFillColor = col;
+                ImPlot::PlotScatter(lid.c_str(), xs.data(), ys.data(), 1, lspec);
+            } else {
+                ImPlot::PlotLine(lid.c_str(), xs.data(), ys.data(), n, lspec);
+            }
         }
 
         ImPlot::EndPlot();
@@ -3363,11 +3735,16 @@ void MasterboardApp::render_tab_regions_compare() {
             dspec.LineColor = ImVec4(0.85f, 0.45f, 0.14f, 1.0f);
             dspec.LineWeight = 1.8f;
             dspec.Marker = ImPlotMarker_Diamond;
-            dspec.MarkerSize = 2.4f;
+            dspec.MarkerSize = (n == 1) ? 6.5f : 2.4f;
             dspec.Flags = ImPlotLineFlags_None;
             std::string dtitle = regs[idx_b].region.name + " - " + regs[idx_a].region.name +
                                  (show_delta_se_bars_ ? " (+/- 1 Stat. SE)" : "");
-            ImPlot::PlotLine(dtitle.c_str(), xs.data(), ds.data(), n, dspec);
+            if (n == 1) {
+                dspec.MarkerFillColor = dspec.LineColor;
+                ImPlot::PlotScatter(dtitle.c_str(), xs.data(), ds.data(), n, dspec);
+            } else {
+                ImPlot::PlotLine(dtitle.c_str(), xs.data(), ds.data(), n, dspec);
+            }
 
             if (show_delta_se_bars_ && !err_xs.empty()) {
                 ImPlotSpec espec;
@@ -3682,9 +4059,11 @@ void MasterboardApp::render_tab_pixel_inspector() {
     // ---- ImPlot: Pixel vs Region & Whole-Chip Traces ----
     const bool reset_tab1 = (applied_plot_gen_[1] != plot_reset_gen_);
     const ImPlotCond plot_cond = reset_tab1 ? ImPlotCond_Always : ImPlotCond_Once;
-    const double q_max_axis = (!info.charges.empty() && info.charges.back() > 0.0)
-                                  ? (info.charges.back() * 1.03)
-                                  : 34000.0;
+    const double q_max_axis = (info.n_charges == 1 && !info.charges.empty())
+                                  ? (std::max)(12000.0, info.charges.back() * 1.5)
+                                  : ((!info.charges.empty() && info.charges.back() > 0.0)
+                                         ? (info.charges.back() * 1.03)
+                                         : 34000.0);
 
     ImGui::Checkbox("Show Stored TTree Points (Raw)", &show_raw_markers_);
     ImGui::SameLine();
@@ -3742,7 +4121,14 @@ void MasterboardApp::render_tab_pixel_inspector() {
                                          : ImVec4(0.28f, 0.28f, 0.30f, 0.70f);
             wspec.LineWeight = 2.0f;
             wspec.Flags = ImPlotLineFlags_None;
-            ImPlot::PlotLine("Whole Chip Mean", xs.data(), ys.data(), n, wspec);
+            if (n == 1) {
+                wspec.Marker = ImPlotMarker_Square;
+                wspec.MarkerSize = 6.0f;
+                wspec.MarkerFillColor = wspec.LineColor;
+                ImPlot::PlotScatter("Whole Chip Mean", xs.data(), ys.data(), n, wspec);
+            } else {
+                ImPlot::PlotLine("Whole Chip Mean", xs.data(), ys.data(), n, wspec);
+            }
         }
 
         // Visible Region mean curves
@@ -3761,7 +4147,14 @@ void MasterboardApp::render_tab_pixel_inspector() {
             rspec.LineWeight = 1.5f;
             rspec.Flags = ImPlotLineFlags_None;
             std::string lbl = "ROI: " + rr.region.name + "##pr" + std::to_string(rr.region.id);
-            ImPlot::PlotLine(lbl.c_str(), xs.data(), ys.data(), n, rspec);
+            if (n == 1) {
+                rspec.Marker = ImPlotMarker_Diamond;
+                rspec.MarkerSize = 6.0f;
+                rspec.MarkerFillColor = rspec.LineColor;
+                ImPlot::PlotScatter(lbl.c_str(), xs.data(), ys.data(), n, rspec);
+            } else {
+                ImPlot::PlotLine(lbl.c_str(), xs.data(), ys.data(), n, rspec);
+            }
         }
 
         // Pinned pixel traces
@@ -3787,7 +4180,14 @@ void MasterboardApp::render_tab_pixel_inspector() {
             pspec.LineColor = col;
             pspec.LineWeight = 2.4f;
             pspec.Flags = ImPlotLineFlags_None;
-            ImPlot::PlotLine(plbl, qs.data(), ys.data(), n, pspec);
+            if (n == 1) {
+                pspec.Marker = ImPlotMarker_Circle;
+                pspec.MarkerSize = 6.5f;
+                pspec.MarkerFillColor = col;
+                ImPlot::PlotScatter(plbl, qs.data(), ys.data(), n, pspec);
+            } else {
+                ImPlot::PlotLine(plbl, qs.data(), ys.data(), n, pspec);
+            }
 
             if (show_raw_markers_ && static_cast<int>(rep.curve_raw.size()) == n) {
                 std::vector<double> rx, ry;

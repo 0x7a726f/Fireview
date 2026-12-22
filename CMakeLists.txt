@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(Fireview VERSION 1.5.3 LANGUAGES C CXX)
+project(Fireview VERSION 1.6.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -19,6 +19,7 @@ set(FIREVIEW_SOURCES
     src/main.cpp
     src/itk_ui.cpp
     src/itk_core.cpp
+    src/itk_json_loader.cpp
     src/itk_native_root.cpp
     src/itk_pub_export.cpp
     "${MINIZ_DIR}/miniz.c"

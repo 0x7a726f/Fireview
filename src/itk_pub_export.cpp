@@ -2154,10 +2154,15 @@ void render_mean_tot_vs_charge(PubCanvas& cv, const ITKDataset& ds,
 
     double xmin = (!info.charges.empty()) ? info.charges.front() : 0.0;
     double xmax = (!info.charges.empty()) ? info.charges.back() : 10000.0;
-    if (xmax <= xmin) xmax = xmin + 1000.0;
-    const double xpad = (xmax - xmin) * 0.04;
-    xmin = std::max(0.0, xmin - xpad);
-    xmax = xmax + xpad;
+    if (xmax <= xmin) {
+        const double pad = std::max(1000.0, xmin * 0.25);
+        xmin = std::max(0.0, xmin - pad);
+        xmax = xmax + pad;
+    } else {
+        const double xpad = (xmax - xmin) * 0.04;
+        xmin = std::max(0.0, xmin - xpad);
+        xmax = xmax + xpad;
+    }
 
     double ymin = 0.0;
     double ymax = 1.0;
@@ -2344,10 +2349,15 @@ void render_delta_tot_vs_charge(PubCanvas& cv, const ITKDataset& ds,
 
     double xmin = (!info.charges.empty()) ? info.charges.front() : 0.0;
     double xmax = (!info.charges.empty()) ? info.charges.back() : 10000.0;
-    if (xmax <= xmin) xmax = xmin + 1000.0;
-    const double xpad = (xmax - xmin) * 0.04;
-    xmin = std::max(0.0, xmin - xpad);
-    xmax += xpad;
+    if (xmax <= xmin) {
+        const double pad = std::max(1000.0, xmin * 0.25);
+        xmin = std::max(0.0, xmin - pad);
+        xmax = xmax + pad;
+    } else {
+        const double xpad = (xmax - xmin) * 0.04;
+        xmin = std::max(0.0, xmin - xpad);
+        xmax += xpad;
+    }
 
     double yspan = dmax - dmin;
     if (yspan < 0.1) yspan = 0.5;
@@ -2850,10 +2860,15 @@ void render_pixel_vs_region_traces(PubCanvas& cv, const ITKDataset& ds,
 
     double xmin = (!info.charges.empty()) ? info.charges.front() : 0.0;
     double xmax = (!info.charges.empty()) ? info.charges.back() : 10000.0;
-    if (xmax <= xmin) xmax = xmin + 1000.0;
-    const double xpad = (xmax - xmin) * 0.04;
-    xmin = std::max(0.0, xmin - xpad);
-    xmax += xpad;
+    if (xmax <= xmin) {
+        const double pad = std::max(1000.0, xmin * 0.25);
+        xmin = std::max(0.0, xmin - pad);
+        xmax = xmax + pad;
+    } else {
+        const double xpad = (xmax - xmin) * 0.04;
+        xmin = std::max(0.0, xmin - xpad);
+        xmax += xpad;
+    }
 
     double ymax = 2.0;
     for (const auto& rr : ref_bundle.regions) {
@@ -3505,12 +3520,59 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
     oss << "#include <TTreeReaderValue.h>\n\n";
     oss << "#include <algorithm>\n";
     oss << "#include <cmath>\n";
+    oss << "#include <cstdlib>\n";
+    oss << "#include <fstream>\n";
     oss << "#include <iostream>\n";
     oss << "#include <limits>\n";
     oss << "#include <map>\n";
     oss << "#include <memory>\n";
+    oss << "#include <sstream>\n";
     oss << "#include <string>\n";
     oss << "#include <vector>\n\n";
+
+    if (info.is_json_source) {
+        oss << "static bool ReadYarrJson2D(const std::string& path, int nCols, int nRows, std::vector<double>& outColMajor) {\n";
+        oss << "    std::ifstream ifs(path);\n";
+        oss << "    if (!ifs) { std::cerr << \"Cannot open JSON: \" << path << std::endl; return false; }\n";
+        oss << "    std::ostringstream ss; ss << ifs.rdbuf();\n";
+        oss << "    const std::string s = ss.str();\n";
+        oss << "    size_t p = s.find(\"\\\"Data\\\"\");\n";
+        oss << "    if (p == std::string::npos) p = s.find(\"\\\"data\\\"\");\n";
+        oss << "    if (p == std::string::npos) return false;\n";
+        oss << "    p = s.find('[', p);\n";
+        oss << "    if (p == std::string::npos) return false;\n";
+        oss << "    outColMajor.assign((size_t)nCols * (size_t)nRows, std::numeric_limits<double>::quiet_NaN());\n";
+        oss << "    int col = 0;\n";
+        oss << "    ++p;\n";
+        oss << "    while (p < s.size() && col < nCols) {\n";
+        oss << "        while (p < s.size() && s[p] != '[' && s[p] != ']') ++p;\n";
+        oss << "        if (p >= s.size() || s[p] == ']') break;\n";
+        oss << "        ++p;\n";
+        oss << "        int row = 0;\n";
+        oss << "        while (p < s.size() && s[p] != ']') {\n";
+        oss << "            while (p < s.size() && (s[p] == ' ' || s[p] == '\\t' || s[p] == '\\r' || s[p] == '\\n' || s[p] == ',')) ++p;\n";
+        oss << "            if (p >= s.size() || s[p] == ']') break;\n";
+        oss << "            if (s.compare(p, 4, \"null\") == 0) {\n";
+        oss << "                if (row < nRows) outColMajor[(size_t)col * (size_t)nRows + (size_t)row] = std::numeric_limits<double>::quiet_NaN();\n";
+        oss << "                ++row; p += 4; continue;\n";
+        oss << "            }\n";
+        oss << "            if (s.compare(p, 3, \"NaN\") == 0 || s.compare(p, 3, \"nan\") == 0) {\n";
+        oss << "                if (row < nRows) outColMajor[(size_t)col * (size_t)nRows + (size_t)row] = std::numeric_limits<double>::quiet_NaN();\n";
+        oss << "                ++row; p += 3; continue;\n";
+        oss << "            }\n";
+        oss << "            char* ep = nullptr;\n";
+        oss << "            double v = std::strtod(s.c_str() + p, &ep);\n";
+        oss << "            if (ep == s.c_str() + p) { ++p; continue; }\n";
+        oss << "            if (row < nRows) outColMajor[(size_t)col * (size_t)nRows + (size_t)row] = v;\n";
+        oss << "            ++row;\n";
+        oss << "            p = (size_t)(ep - s.c_str());\n";
+        oss << "        }\n";
+        oss << "        if (p < s.size() && s[p] == ']') ++p;\n";
+        oss << "        ++col;\n";
+        oss << "    }\n";
+        oss << "    return col > 0;\n";
+        oss << "}\n\n";
+    }
 
     oss << "struct AtlasPubRegion {\n";
     oss << "    std::string name;\n";
@@ -3683,27 +3745,49 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
     }
     oss << "};\n\n";
 
-    oss << "    std::unique_ptr<TFile> f(TFile::Open(rootPath, \"READ\"));\n";
-    oss << "    if (!f || f->IsZombie()) { std::cerr << \"Cannot open \" << rootPath << std::endl; return; }\n";
-    oss << "    TTree* tree = dynamic_cast<TTree*>(f->Get(\"CalibrationTree\"));\n";
-    oss << "    if (!tree) { std::cerr << \"CalibrationTree missing.\" << std::endl; return; }\n\n";
+    if (info.is_json_source) {
+        oss << "    (void)rootPath;\n";
+        oss << "    // Pass 1: YARR JSON charge steps & source files\n";
+        oss << "    std::vector<double> uCharges = {";
+        oss << std::setprecision(10);
+        for (size_t k = 0; k < info.charges.size(); ++k) {
+            if (k > 0) oss << ", ";
+            oss << info.charges[k];
+        }
+        oss << "};\n";
+        oss << "    std::vector<std::string> jsonFiles = {\n";
+        for (size_t k = 0; k < info.source_json_files.size(); ++k) {
+            oss << "        \"" << root_escape(info.source_json_files[k]) << "\"";
+            if (k + 1 < info.source_json_files.size()) oss << ",";
+            oss << "\n";
+        }
+        oss << "    };\n";
+        oss << "    const int nQ = (int)uCharges.size();\n";
+        oss << "    if (nQ <= 0) { std::cerr << \"No charge steps found in JSON dataset.\" << std::endl; return; }\n";
+        oss << "    const int qIdx = std::max(0, std::min(SEL_Q_IDX, nQ - 1));\n\n";
+    } else {
+        oss << "    std::unique_ptr<TFile> f(TFile::Open(rootPath, \"READ\"));\n";
+        oss << "    if (!f || f->IsZombie()) { std::cerr << \"Cannot open \" << rootPath << std::endl; return; }\n";
+        oss << "    TTree* tree = dynamic_cast<TTree*>(f->Get(\"CalibrationTree\"));\n";
+        oss << "    if (!tree) { std::cerr << \"CalibrationTree missing.\" << std::endl; return; }\n\n";
 
-    oss << "    // Pass 1: collect unique sorted charge steps\n";
-    oss << "    std::map<long long, double> qMap;\n";
-    oss << "    {\n";
-    oss << "        TTreeReader r1(tree);\n";
-    oss << "        TTreeReaderValue<std::vector<double>> charges(r1, \"charges\");\n";
-    oss << "        while (r1.Next()) {\n";
-    oss << "            for (double q : *charges) if (std::isfinite(q) && std::fabs(q) <= 1e12) qMap[(long long)std::llround(q * 1000.0)] = q;\n";
-    oss << "        }\n";
-    oss << "    }\n";
-    oss << "    std::vector<double> uCharges;\n";
-    oss << "    for (const auto& kv : qMap) {\n";
-    oss << "        if (uCharges.empty() || std::fabs(kv.second - uCharges.back()) > 1e-3) uCharges.push_back(kv.second);\n";
-    oss << "    }\n";
-    oss << "    const int nQ = (int)uCharges.size();\n";
-    oss << "    if (nQ <= 0) { std::cerr << \"No finite charge steps found in CalibrationTree.\" << std::endl; return; }\n";
-    oss << "    const int qIdx = std::max(0, std::min(SEL_Q_IDX, nQ - 1));\n\n";
+        oss << "    // Pass 1: collect unique sorted charge steps\n";
+        oss << "    std::map<long long, double> qMap;\n";
+        oss << "    {\n";
+        oss << "        TTreeReader r1(tree);\n";
+        oss << "        TTreeReaderValue<std::vector<double>> charges(r1, \"charges\");\n";
+        oss << "        while (r1.Next()) {\n";
+        oss << "            for (double q : *charges) if (std::isfinite(q) && std::fabs(q) <= 1e12) qMap[(long long)std::llround(q * 1000.0)] = q;\n";
+        oss << "        }\n";
+        oss << "    }\n";
+        oss << "    std::vector<double> uCharges;\n";
+        oss << "    for (const auto& kv : qMap) {\n";
+        oss << "        if (uCharges.empty() || std::fabs(kv.second - uCharges.back()) > 1e-3) uCharges.push_back(kv.second);\n";
+        oss << "    }\n";
+        oss << "    const int nQ = (int)uCharges.size();\n";
+        oss << "    if (nQ <= 0) { std::cerr << \"No finite charge steps found in CalibrationTree.\" << std::endl; return; }\n";
+        oss << "    const int qIdx = std::max(0, std::min(SEL_Q_IDX, nQ - 1));\n\n";
+    }
 
     oss << "    // Allocate selected empirical accumulators (Welford online mean & M2)\n";
     oss << "    const int NX = SWAP_AXES ? N_ROWS : N_COLS;\n";
@@ -3746,43 +3830,54 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
     oss << "    std::vector<std::vector<double>> pinZOH(pinnedPixels.size(), std::vector<double>(nQ, std::nan(\"\")));\n";
     oss << "    std::vector<std::vector<double>> pinRaw(pinnedPixels.size(), std::vector<double>(nQ, std::nan(\"\")));\n\n";
 
-    oss << "    // Pass 2A: stream empirical pixel records (last-entry-wins on duplicate pixID)\n";
-    oss << "    const bool hasPixID = (tree->GetBranch(\"pixID\") != nullptr);\n";
-    oss << "    TTreeReader r2(tree);\n";
-    oss << "    TTreeReaderValue<std::vector<double>> charges(r2, \"charges\");\n";
-    oss << "    TTreeReaderValue<std::vector<double>> tots(r2, \"tots\");\n";
-    oss << "    std::unique_ptr<TTreeReaderValue<Int_t>> pixIDVal;\n";
-    oss << "    if (hasPixID) pixIDVal.reset(new TTreeReaderValue<Int_t>(r2, \"pixID\"));\n";
-    oss << "    auto findQIdx = [&](double q) -> int {\n";
-    oss << "        if (!std::isfinite(q) || std::fabs(q) > 1e12) return -1;\n";
-    oss << "        auto it = std::lower_bound(uCharges.begin(), uCharges.end(), q - 1e-3);\n";
-    oss << "        if (it != uCharges.end() && std::fabs(*it - q) <= 1e-3) return (int)(it - uCharges.begin());\n";
-    oss << "        if (it != uCharges.begin()) { --it; if (std::fabs(*it - q) <= 1e-3) return (int)(it - uCharges.begin()); }\n";
-    oss << "        return -1;\n";
-    oss << "    };\n";
     oss << "    auto welfordPush = [](int& cnt, double& mean, double& m2, double x) {\n";
     oss << "        cnt++;\n";
     oss << "        double delta = x - mean;\n";
     oss << "        mean += delta / cnt;\n";
     oss << "        m2 += delta * (x - mean);\n";
     oss << "    };\n";
-    oss << "    long long entryIdx = 0;\n";
-    oss << "    while (r2.Next()) {\n";
-    oss << "        long long pid = hasPixID ? (long long)(**pixIDVal) : entryIdx;\n";
-    oss << "        ++entryIdx;\n";
-    oss << "        if (pid < 0 || pid >= TOTAL_PIXELS) continue;\n";
-    oss << "        double* rawSlice = &pixRaw[(size_t)pid * (size_t)nQ];\n";
-    oss << "        for (int k = 0; k < nQ; ++k) rawSlice[k] = std::numeric_limits<double>::quiet_NaN();\n";
-    oss << "        const auto& cv = *charges;\n";
-    oss << "        const auto& tv = *tots;\n";
-    oss << "        const size_t len = std::min(cv.size(), tv.size());\n";
-    oss << "        for (size_t i = 0; i < len; ++i) {\n";
-    oss << "            int qk = findQIdx(cv[i]);\n";
-    oss << "            if (qk >= 0 && std::isfinite(tv[i])) {\n";
-    oss << "                rawSlice[qk] = tv[i];\n";
-    oss << "            }\n";
-    oss << "        }\n";
-    oss << "    }\n\n";
+    if (info.is_json_source) {
+        oss << "    // Pass 2A: read full N_COLS x N_ROWS YARR JSON pixel maps into pixRaw\n";
+        oss << "    for (int k = 0; k < nQ && k < (int)jsonFiles.size(); ++k) {\n";
+        oss << "        std::vector<double> slice;\n";
+        oss << "        if (!ReadYarrJson2D(jsonFiles[k], N_COLS, N_ROWS, slice)) return;\n";
+        oss << "        for (int pid = 0; pid < TOTAL_PIXELS; ++pid) {\n";
+        oss << "            pixRaw[(size_t)pid * (size_t)nQ + (size_t)k] = slice[pid];\n";
+        oss << "        }\n";
+        oss << "    }\n\n";
+    } else {
+        oss << "    // Pass 2A: stream empirical pixel records (last-entry-wins on duplicate pixID)\n";
+        oss << "    const bool hasPixID = (tree->GetBranch(\"pixID\") != nullptr);\n";
+        oss << "    TTreeReader r2(tree);\n";
+        oss << "    TTreeReaderValue<std::vector<double>> charges(r2, \"charges\");\n";
+        oss << "    TTreeReaderValue<std::vector<double>> tots(r2, \"tots\");\n";
+        oss << "    std::unique_ptr<TTreeReaderValue<Int_t>> pixIDVal;\n";
+        oss << "    if (hasPixID) pixIDVal.reset(new TTreeReaderValue<Int_t>(r2, \"pixID\"));\n";
+        oss << "    auto findQIdx = [&](double q) -> int {\n";
+        oss << "        if (!std::isfinite(q) || std::fabs(q) > 1e12) return -1;\n";
+        oss << "        auto it = std::lower_bound(uCharges.begin(), uCharges.end(), q - 1e-3);\n";
+        oss << "        if (it != uCharges.end() && std::fabs(*it - q) <= 1e-3) return (int)(it - uCharges.begin());\n";
+        oss << "        if (it != uCharges.begin()) { --it; if (std::fabs(*it - q) <= 1e-3) return (int)(it - uCharges.begin()); }\n";
+        oss << "        return -1;\n";
+        oss << "    };\n";
+        oss << "    long long entryIdx = 0;\n";
+        oss << "    while (r2.Next()) {\n";
+        oss << "        long long pid = hasPixID ? (long long)(**pixIDVal) : entryIdx;\n";
+        oss << "        ++entryIdx;\n";
+        oss << "        if (pid < 0 || pid >= TOTAL_PIXELS) continue;\n";
+        oss << "        double* rawSlice = &pixRaw[(size_t)pid * (size_t)nQ];\n";
+        oss << "        for (int k = 0; k < nQ; ++k) rawSlice[k] = std::numeric_limits<double>::quiet_NaN();\n";
+        oss << "        const auto& cv = *charges;\n";
+        oss << "        const auto& tv = *tots;\n";
+        oss << "        const size_t len = std::min(cv.size(), tv.size());\n";
+        oss << "        for (size_t i = 0; i < len; ++i) {\n";
+        oss << "            int qk = findQIdx(cv[i]);\n";
+        oss << "            if (qk >= 0 && std::isfinite(tv[i])) {\n";
+        oss << "                rawSlice[qk] = tv[i];\n";
+        oss << "            }\n";
+        oss << "        }\n";
+        oss << "    }\n\n";
+    }
 
     oss << "    // Pass 2B: aggregate over full 0..TOTAL_PIXELS matrix (includes unseen pixIDs)\n";
     oss << "    auto snapHistX = [](double v) { return (v >= 0.0 && v < 16.0) ? std::min(15.999999, v + 1e-6) : v; };\n";
@@ -4149,16 +4244,16 @@ std::string generate_publication_root_macro(const ITKDataset& ds,
         oss << "        leg.SetBorderSize(0); leg.SetFillStyle(0);\n";
         oss << "        if (!HAS_WHOLE_CHIP_REG) {\n";
         oss << "            auto* gChip = new TGraph();\n";
-        oss << "            gChip->SetLineColor(kGray+2); gChip->SetLineStyle(2); gChip->SetLineWidth(2);\n";
+        oss << "            gChip->SetLineColor(kGray+2); gChip->SetMarkerColor(kGray+2); gChip->SetMarkerStyle(21); gChip->SetLineStyle(2); gChip->SetLineWidth(2);\n";
         oss << "            int ptC = 0; for (int k = 0; k < nQ; ++k) if (chipCnt[k] > 0) gChip->SetPoint(ptC++, uCharges[k], chipSum[k] / chipCnt[k]);\n";
-        oss << "            if (ptC > 0) { mg.Add(gChip, \"L\"); leg.AddEntry(gChip, \"Whole Chip Mean\", \"l\"); }\n";
+        oss << "            if (ptC > 0) { mg.Add(gChip, ptC == 1 ? \"P\" : \"L\"); leg.AddEntry(gChip, \"Whole Chip Mean\", ptC == 1 ? \"p\" : \"l\"); }\n";
         oss << "        }\n";
         oss << "        if (HAS_USER_REGIONS) {\n";
         oss << "            for (size_t ri = 0; ri < nReg; ++ri) {\n";
         oss << "                auto* gr = new TGraph();\n";
-        oss << "                gr->SetLineColor(kColors[ri % 6]); gr->SetLineStyle(7); gr->SetLineWidth(2);\n";
+        oss << "                gr->SetLineColor(kColors[ri % 6]); gr->SetMarkerColor(kColors[ri % 6]); gr->SetMarkerStyle(22); gr->SetLineStyle(7); gr->SetLineWidth(2);\n";
         oss << "                int pt = 0; for (int k = 0; k < nQ; ++k) if (regCnt[ri][k] > 0) gr->SetPoint(pt++, uCharges[k], regMean[ri][k]);\n";
-        oss << "                if (pt > 0) { mg.Add(gr, \"L\"); leg.AddEntry(gr, Form(\"%s Mean\", regions[ri].name.c_str()), \"l\"); }\n";
+        oss << "                if (pt > 0) { mg.Add(gr, pt == 1 ? \"P\" : \"L\"); leg.AddEntry(gr, Form(\"%s Mean\", regions[ri].name.c_str()), pt == 1 ? \"p\" : \"l\"); }\n";
         oss << "            }\n";
         oss << "        }\n";
         oss << "        TGraph* gRawEx = nullptr;\n";
