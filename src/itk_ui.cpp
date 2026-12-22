@@ -1969,15 +1969,18 @@ void MasterboardApp::render_toolbar() {
     const double cur_q = info.charges[charge_idx_];
 
     ImGui::SameLine();
+    ImGui::AlignTextToFramePadding();
     ImGui::TextDisabled("|");
     ImGui::SameLine();
 
     if (info.n_charges == 1) {
+        const ImVec4 q_badge_col = dark_mode_ ? ImVec4(0.45f, 0.75f, 0.98f, 1.0f) : active_accent;
         push_mono_font();
         ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(active_accent, "Single Q: %s", format_charge(cur_q).c_str());
+        ImGui::TextColored(q_badge_col, "Single Q: %s", format_charge(cur_q).c_str());
         pop_mono_font();
         draw_help_tooltip("Single-energy 2D ToT map (1 injected charge point). Open a sweep folder or select multiple JSONs for multi-Q curves.");
+        ImGui::SameLine();
     } else {
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted("Q:");

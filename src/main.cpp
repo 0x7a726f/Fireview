@@ -578,7 +578,7 @@ int main(int argc, char** argv) {
     HWND hwnd = CreateWindowExW(
         WS_EX_ACCEPTFILES,
         wc.lpszClassName,
-        L"Fireview v1.6.0 - ATLAS ITkPixV2 Calibration Viewer",
+        L"Fireview v1.6.1 - ATLAS ITkPixV2 Calibration Viewer",
         WS_OVERLAPPEDWINDOW,
         pos_x, pos_y, win_w, win_h,
         nullptr, nullptr, wc.hInstance, nullptr);

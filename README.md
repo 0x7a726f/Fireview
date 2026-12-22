@@ -70,10 +70,10 @@ build\Fireview.exe
 ### Windows release package
 
 ```bat
-package_release.bat v1.6.0
+package_release.bat v1.6.1
 ```
 
-This creates `dist\Fireview_v1.6.0_win64.zip` (v1.6.0 adds zero-dependency C++17 YARR `.json` support for plain single-energy maps, multi-folder charge sweeps, sibling-sweep auto-detection, multi-select/drop sweeps, self-contained sweep JSONs, full 400x384 matrix ingestion, and JSON-compatible ROOT `.C` macro export — building on v1.5.3's dynamic `FontScaleDpi` scaling, hardened `.root` decompression, DX11 resize recovery, overlap-aware SE, and full UTF-8 Unicode path support).
+This creates `dist\Fireview_v1.6.1_win64.zip` (v1.6.1 fixes single-energy JSON toolbar layout wrapping & contrast on top of v1.6.0's zero-dependency C++17 YARR `.json` support for plain single-energy maps, multi-folder charge sweeps, sibling-sweep auto-detection, multi-select/drop sweeps, self-contained sweep JSONs, full 400x384 matrix ingestion, and JSON-compatible ROOT `.C` macro export).
 
 ### CMake (Windows Win32 / DirectX 11)
 
